@@ -108,20 +108,42 @@ def get_dashboard(request: Request):
             # 3. Actual payments received and refunds issued today.
             cursor.execute(
                 """
-                SELECT COALESCE(SUM(amount), 0) AS total_payments_today
-                FROM public.bill_payments
-                WHERE payment_date >= CURRENT_DATE
-                  AND payment_date < CURRENT_DATE + INTERVAL '1 day'
+                SELECT
+                    COALESCE((
+                        SELECT SUM(amount)
+                        FROM public.bill_payments
+                        WHERE LOWER(BTRIM(payment_method)) NOT IN ('advance', 'ip deposit')
+                          AND payment_date >= CURRENT_DATE
+                          AND payment_date < CURRENT_DATE + INTERVAL '1 day'
+                    ), 0)
+                    +
+                    COALESCE((
+                        SELECT SUM(amount)
+                        FROM public.patient_advances
+                        WHERE collected_at >= CURRENT_DATE
+                          AND collected_at < CURRENT_DATE + INTERVAL '1 day'
+                    ), 0) AS total_payments_today
                 """
             )
             payment_collection = cursor.fetchone()
 
             cursor.execute(
                 """
-                SELECT COALESCE(SUM(refund_amount), 0) AS refunds_today
-                FROM public.payment_refunds
-                WHERE created_at >= CURRENT_DATE
-                  AND created_at < CURRENT_DATE + INTERVAL '1 day'
+                SELECT
+                    COALESCE((
+                        SELECT SUM(refund_amount)
+                        FROM public.payment_refunds
+                        WHERE created_at >= CURRENT_DATE
+                          AND created_at < CURRENT_DATE + INTERVAL '1 day'
+                    ), 0)
+                    +
+                    COALESCE((
+                        SELECT SUM(amount)
+                        FROM public.patient_advance_transactions
+                        WHERE transaction_type IN ('ADVANCE_REFUND', 'IP_DEPOSIT_REFUND')
+                          AND created_at >= CURRENT_DATE
+                          AND created_at < CURRENT_DATE + INTERVAL '1 day'
+                    ), 0) AS refunds_today
                 """
             )
             refund_collection = cursor.fetchone()
@@ -134,9 +156,21 @@ def get_dashboard(request: Request):
 
             # Shared payment and refund aggregations for bill balances.
             payment_totals_sql = """
-                SELECT bill_id, SUM(amount) AS amount_paid
-                FROM public.bill_payments
-                GROUP BY bill_id
+                SELECT bill_id, SUM(amount_paid) AS amount_paid
+                FROM (
+                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
+                    FROM public.bill_payments GROUP BY bill_id
+                    UNION ALL
+                    SELECT bill_id, SUM(CASE
+                        WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                        WHEN transaction_type = 'REVERSAL'
+                             AND source_account = 'BILL'
+                             AND destination_account = 'IP_DEPOSIT' THEN -amount
+                        ELSE 0 END) AS amount_paid
+                    FROM public.patient_advance_transactions
+                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    GROUP BY bill_id
+                ) sources GROUP BY bill_id
             """
             refund_totals_sql = """
                 SELECT bill_id, SUM(refund_amount) AS total_refunds
@@ -146,7 +180,8 @@ def get_dashboard(request: Request):
             # Keep these formulas identical to the billing service:
             # - amount_paid is net of refunds
             # - outstanding is based on gross payments; refunds do not reopen a bill
-            # - IP deposit balance is net paid minus the bill total
+            # - IP deposit balance combines retained bill overpayment with
+            #   the unspent advance-ledger deposit attached to that IP bill.
             gross_paid_sql = "COALESCE(pay.amount_paid, 0)"
             total_refunds_sql = "COALESCE(ref.total_refunds, 0)"
             net_paid_sql = f"({gross_paid_sql} - {total_refunds_sql})"
@@ -154,7 +189,12 @@ def get_dashboard(request: Request):
                 f"GREATEST(COALESCE(b.total_amount, 0) - {gross_paid_sql}, 0)"
             )
             deposit_balance_sql = (
-                f"GREATEST({net_paid_sql} - COALESCE(b.total_amount, 0), 0)"
+                f"GREATEST({net_paid_sql} - COALESCE(b.total_amount, 0), 0) "
+                "+ GREATEST(COALESCE((SELECT "
+                "COALESCE(SUM(t.amount) FILTER (WHERE t.destination_account = 'IP_DEPOSIT'), 0) "
+                "- COALESCE(SUM(t.amount) FILTER (WHERE t.source_account = 'IP_DEPOSIT'), 0) "
+                "FROM public.patient_advance_transactions t "
+                "WHERE t.bill_id = b.id), 0), 0)"
             )
 
             # 4. Outstanding balance across all bills.
@@ -186,18 +226,36 @@ def get_dashboard(request: Request):
                         CURRENT_DATE,
                         INTERVAL '1 day'
                     )::date AS day
-                ), payments AS (
-                    SELECT payment_date::date AS day, SUM(amount) AS amount
+                ), receipt_events AS (
+                    SELECT payment_date::date AS day, amount
                     FROM public.bill_payments
-                    WHERE payment_date >= CURRENT_DATE - INTERVAL '6 days'
+                    WHERE LOWER(BTRIM(payment_method)) NOT IN ('advance', 'ip deposit')
+                      AND payment_date >= CURRENT_DATE - INTERVAL '6 days'
                       AND payment_date < CURRENT_DATE + INTERVAL '1 day'
-                    GROUP BY payment_date::date
-                ), refunds AS (
-                    SELECT created_at::date AS day, SUM(refund_amount) AS amount
+                    UNION ALL
+                    SELECT collected_at::date AS day, amount
+                    FROM public.patient_advances
+                    WHERE collected_at >= CURRENT_DATE - INTERVAL '6 days'
+                      AND collected_at < CURRENT_DATE + INTERVAL '1 day'
+                ), payments AS (
+                    SELECT day, SUM(amount) AS amount
+                    FROM receipt_events
+                    GROUP BY day
+                ), refund_events AS (
+                    SELECT created_at::date AS day, refund_amount AS amount
                     FROM public.payment_refunds
                     WHERE created_at >= CURRENT_DATE - INTERVAL '6 days'
                       AND created_at < CURRENT_DATE + INTERVAL '1 day'
-                    GROUP BY created_at::date
+                    UNION ALL
+                    SELECT created_at::date AS day, amount
+                    FROM public.patient_advance_transactions
+                    WHERE transaction_type IN ('ADVANCE_REFUND', 'IP_DEPOSIT_REFUND')
+                      AND created_at >= CURRENT_DATE - INTERVAL '6 days'
+                      AND created_at < CURRENT_DATE + INTERVAL '1 day'
+                ), refunds AS (
+                    SELECT day, SUM(amount) AS amount
+                    FROM refund_events
+                    GROUP BY day
                 )
                 SELECT
                     d.day,
@@ -355,7 +413,16 @@ def get_dashboard(request: Request):
                     }
                 )
 
+            # Advance figures are returned only to users who have the
+            # dedicated advance-view permission. This keeps the existing
+            # dashboard and billing calculations untouched.
+            advance_summary = None
+            if permissions.get("advances.view") is True:
+                from Services.advance_service import get_dashboard_summary
+                advance_summary = get_dashboard_summary()
+
             return {
+                "advance_summary": advance_summary,
                 "summary": {
                     "patients_registered_today": patient_counts[
                         "patients_registered_today"

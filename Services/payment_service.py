@@ -6,6 +6,7 @@ from psycopg2.extras import RealDictCursor
 
 from Core.logger import get_logger
 from Schemas.billing_schema import RecordPaymentRequest
+from Services.advance_service import record_advance_bill_payment
 from Utils.billing_helpers import (
     ensure_payment_table,
     get_db_connection,
@@ -20,6 +21,39 @@ def record_payment_service(
     payload: RecordPaymentRequest,
     created_by: int,
 ):
+    # General Advance applications are processed by the patient-advance
+    # ledger. IP Deposit is no longer a selectable payment method; it is
+    # consumed automatically when an IP bill develops an outstanding balance.
+    # Existing cash/UPI/card payment flow below remains unchanged.
+    if payload.payment_method == "IP Deposit":
+        raise HTTPException(
+            status_code=422,
+            detail="IP Deposit is applied automatically against IP bill outstanding amounts. Do not select it as a payment method.",
+        )
+
+    if payload.payment_method == "Advance":
+        lookup_connection = get_db_connection()
+        try:
+            with lookup_connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    "SELECT patient_db_id FROM public.bills WHERE id = %s",
+                    (bill_id,),
+                )
+                bill_row = cursor.fetchone()
+                if not bill_row:
+                    raise HTTPException(status_code=404, detail="Bill not found.")
+                return record_advance_bill_payment(
+                    bill_id=bill_id,
+                    patient_id=bill_row["patient_db_id"],
+                    amount=payload.amount,
+                    created_by=created_by,
+                    notes=payload.notes,
+                    payment_method=payload.payment_method,
+                    reference_number=payload.reference_number,
+                )
+        finally:
+            lookup_connection.close()
+
     connection = None
 
     try:
@@ -52,12 +86,29 @@ def record_payment_service(
                 cursor.execute(
                     """
                     SELECT
-                        COALESCE(payments.amount_paid, 0) AS gross_paid,
+                        COALESCE(payments.amount_paid, 0)
+                            + COALESCE((
+                                SELECT SUM(t.amount)
+                                FROM public.patient_advance_transactions t
+                                WHERE t.bill_id = requested_bill.bill_id
+                                  AND t.transaction_type = 'IP_DEPOSIT_USED'
+                            ), 0)
+                            - COALESCE((
+                                SELECT SUM(r.amount)
+                                FROM public.patient_advance_transactions r
+                                JOIN public.patient_advance_transactions original
+                                  ON original.id = r.related_transaction_id
+                                WHERE original.bill_id = requested_bill.bill_id
+                                  AND original.transaction_type = 'IP_DEPOSIT_USED'
+                                  AND r.transaction_type = 'REVERSAL'
+                                  AND r.source_account = 'BILL'
+                                  AND r.destination_account = 'IP_DEPOSIT'
+                            ), 0) AS gross_paid,
                         COALESCE(refunds.total_refunded, 0)
                             AS total_refunded
                     FROM (SELECT %s::BIGINT AS bill_id) requested_bill
                     LEFT JOIN (
-                        SELECT bill_id, SUM(amount) AS amount_paid
+                        SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
                         FROM public.bill_payments
                         WHERE bill_id = %s
                         GROUP BY bill_id

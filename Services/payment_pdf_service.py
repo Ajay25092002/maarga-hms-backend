@@ -785,7 +785,10 @@ def _make_receipt_table(payment, styles):
         [
             _p(receipt_number, styles["table_normal"]),
             _p(payment_date, styles["table_normal"]),
-            _p("Received", styles["table_normal"]),
+            _p(
+                "Received",
+                styles["table_normal"],
+            ),
             _p(payment.get("payment_method"), styles["table_normal"]),
             _p(f"{amount:,.2f}", styles["table_right"]),
         ],
@@ -799,6 +802,7 @@ def _make_receipt_table(payment, styles):
         ],
     ]
 
+
     table = Table(
         rows,
 
@@ -810,11 +814,7 @@ def _make_receipt_table(payment, styles):
             CONTENT_WIDTH * 0.26,
         ],
 
-        rowHeights=[
-            7 * mm,
-            7 * mm,
-            7 * mm,
-        ],
+        rowHeights=[7 * mm] * len(rows),
     )
 
     table.setStyle(
@@ -1102,6 +1102,16 @@ def generate_payment_receipt_pdf(
             )
 
         payment = dict(row)
+        if payment.get("notes"):
+            system_prefixes = (
+                "Additional advance transferred to IP deposit:",
+                "Automatically applied from IP deposit",
+            )
+            kept_notes = [
+                line for line in str(payment["notes"]).splitlines()
+                if not line.strip().startswith(system_prefixes)
+            ]
+            payment["notes"] = "\\n".join(kept_notes).strip() or None
 
         # ----------------------------------------------------
         # BASIC VALUES

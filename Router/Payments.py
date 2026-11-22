@@ -26,6 +26,21 @@ router = APIRouter(
 )
 
 
+def _receipt_notes_without_system_allocation_notes(notes):
+    if not notes:
+        return notes
+    system_prefixes = (
+        "Additional advance transferred to IP deposit:",
+        "Automatically applied from IP deposit",
+    )
+    kept = [
+        line for line in str(notes).splitlines()
+        if not line.strip().startswith(system_prefixes)
+    ]
+    cleaned = "\\n".join(kept).strip()
+    return cleaned or None
+
+
 # -------------------------------------------------------------------
 # Get payment collectors
 # GET /api/payments/collectors
@@ -116,7 +131,10 @@ def list_payments(
     try:
         connection = get_db_connection()
 
-        where = []
+        # Historical rows created by the old auto-deposit implementation were
+        # internal adjustments, not patient receipts. Keep them in the database
+        # for audit, but exclude them from Payments & Receipts.
+        where = ["LOWER(BTRIM(bp.payment_method)) <> 'ip deposit'"]
         params = []
 
         # Search by patient, bill, receipt, or reference.
@@ -172,6 +190,33 @@ def list_payments(
             cursor_factory=RealDictCursor
         ) as cursor:
 
+            # Aggregate every record matching the active filters. This is
+            # intentionally separate from the paginated table query so KPIs
+            # never represent only the current page.
+            cursor.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS transaction_count,
+                    COALESCE(SUM(bp.amount), 0) AS total_bill_payments,
+                    COALESCE(SUM(bp.amount) FILTER (
+                        WHERE LOWER(BTRIM(bp.payment_method)) = 'cash'
+                    ), 0) AS cash_collections,
+                    COALESCE(SUM(bp.amount) FILTER (
+                        WHERE LOWER(BTRIM(bp.payment_method))
+                            NOT IN ('cash', 'advance', 'ip deposit')
+                    ), 0) AS non_cash_collections,
+                    COALESCE(SUM(bp.amount) FILTER (
+                        WHERE LOWER(BTRIM(bp.payment_method)) = 'advance'
+                    ), 0) AS advance_applied
+                FROM public.bill_payments bp
+                JOIN public.bills b ON b.id = bp.bill_id
+                JOIN public.patients p ON p.id = b.patient_db_id
+                {where_sql}
+                """,
+                tuple(params),
+            )
+            summary_row = dict(cursor.fetchone())
+
             # Count matching payment records.
             cursor.execute(
                 f"""
@@ -217,9 +262,22 @@ def list_payments(
                     p.mobile AS patient_mobile,
 
                     COALESCE((
-                        SELECT SUM(bp2.amount)
+                        SELECT SUM(COALESCE(bp2.bill_applied_amount, bp2.amount))
                         FROM public.bill_payments bp2
                         WHERE bp2.bill_id = b.id
+                    ), 0) + COALESCE((
+                        SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                        WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                    ), 0) - COALESCE((
+                        SELECT SUM(r.amount)
+                        FROM public.patient_advance_transactions r
+                        JOIN public.patient_advance_transactions original
+                          ON original.id = r.related_transaction_id
+                        WHERE original.bill_id = b.id
+                          AND original.transaction_type = 'IP_DEPOSIT_USED'
+                          AND r.transaction_type = 'REVERSAL'
+                          AND r.source_account = 'BILL'
+                          AND r.destination_account = 'IP_DEPOSIT'
                     ), 0) AS bill_amount_paid,
 
                     COALESCE((
@@ -230,22 +288,51 @@ def list_payments(
 
                     GREATEST(
                         COALESCE((
-                            SELECT SUM(bp3.amount)
-                            FROM public.bill_payments bp3
-                            WHERE bp3.bill_id = b.id
-                        ), 0) - COALESCE((
+                            SELECT SUM(COALESCE(bp3.bill_applied_amount, bp3.amount))
+                            FROM public.bill_payments bp3 WHERE bp3.bill_id = b.id
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                        ), 0)
+                        - COALESCE((
+                            SELECT SUM(r.amount)
+                            FROM public.patient_advance_transactions r
+                            JOIN public.patient_advance_transactions original
+                              ON original.id = r.related_transaction_id
+                            WHERE original.bill_id = b.id
+                              AND original.transaction_type = 'IP_DEPOSIT_USED'
+                              AND r.transaction_type = 'REVERSAL'
+                              AND r.source_account = 'BILL'
+                              AND r.destination_account = 'IP_DEPOSIT'
+                        ), 0)
+                        - COALESCE((
                             SELECT SUM(pr3.refund_amount)
-                            FROM public.payment_refunds pr3
-                            WHERE pr3.bill_id = b.id
+                            FROM public.payment_refunds pr3 WHERE pr3.bill_id = b.id
                         ), 0),
                         0
                     ) AS bill_net_paid,
 
                     GREATEST(
                         b.total_amount - COALESCE((
-                            SELECT SUM(bp6.amount)
+                            SELECT SUM(COALESCE(bp6.bill_applied_amount, bp6.amount))
                             FROM public.bill_payments bp6
                             WHERE bp6.bill_id = b.id
+                        ), 0)
+                        - COALESCE((
+                            SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(r.amount)
+                            FROM public.patient_advance_transactions r
+                            JOIN public.patient_advance_transactions original
+                              ON original.id = r.related_transaction_id
+                            WHERE original.bill_id = b.id
+                              AND original.transaction_type = 'IP_DEPOSIT_USED'
+                              AND r.transaction_type = 'REVERSAL'
+                              AND r.source_account = 'BILL'
+                              AND r.destination_account = 'IP_DEPOSIT'
                         ), 0),
                         0
                     ) AS bill_outstanding_amount
@@ -273,6 +360,13 @@ def list_payments(
 
         return {
             "items": rows,
+            "summary": {
+                "total_bill_payments": float(summary_row["total_bill_payments"] or 0),
+                "cash_collections": float(summary_row["cash_collections"] or 0),
+                "non_cash_collections": float(summary_row["non_cash_collections"] or 0),
+                "advance_applied": float(summary_row["advance_applied"] or 0),
+                "transaction_count": int(summary_row["transaction_count"] or 0),
+            },
             "pagination": {
                 "page": page,
                 "page_size": page_size,
@@ -313,7 +407,16 @@ def create_payment(
 ):
     """Record a payment using the authenticated user's ID."""
 
-    created_by = current_user["user"]["id"]
+    authenticated_user = current_user["user"]
+    created_by = authenticated_user["id"]
+
+    if payload.payment_method in {"Advance", "IP Deposit"}:
+        permissions = authenticated_user.get("permissions") or {}
+        if permissions.get("advances.apply") is not True:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to apply patient advances.",
+            )
 
     return record_payment_service(
         bill_id=bill_id,
@@ -366,9 +469,22 @@ def get_payment(
                     p.mobile AS patient_mobile,
 
                     COALESCE((
-                        SELECT SUM(bp2.amount)
+                        SELECT SUM(COALESCE(bp2.bill_applied_amount, bp2.amount))
                         FROM public.bill_payments bp2
                         WHERE bp2.bill_id = b.id
+                    ), 0) + COALESCE((
+                        SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                        WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                    ), 0) - COALESCE((
+                        SELECT SUM(r.amount)
+                        FROM public.patient_advance_transactions r
+                        JOIN public.patient_advance_transactions original
+                          ON original.id = r.related_transaction_id
+                        WHERE original.bill_id = b.id
+                          AND original.transaction_type = 'IP_DEPOSIT_USED'
+                          AND r.transaction_type = 'REVERSAL'
+                          AND r.source_account = 'BILL'
+                          AND r.destination_account = 'IP_DEPOSIT'
                     ), 0) AS bill_amount_paid,
 
                     COALESCE((
@@ -379,22 +495,51 @@ def get_payment(
 
                     GREATEST(
                         COALESCE((
-                            SELECT SUM(bp3.amount)
-                            FROM public.bill_payments bp3
-                            WHERE bp3.bill_id = b.id
-                        ), 0) - COALESCE((
+                            SELECT SUM(COALESCE(bp3.bill_applied_amount, bp3.amount))
+                            FROM public.bill_payments bp3 WHERE bp3.bill_id = b.id
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                        ), 0)
+                        - COALESCE((
+                            SELECT SUM(r.amount)
+                            FROM public.patient_advance_transactions r
+                            JOIN public.patient_advance_transactions original
+                              ON original.id = r.related_transaction_id
+                            WHERE original.bill_id = b.id
+                              AND original.transaction_type = 'IP_DEPOSIT_USED'
+                              AND r.transaction_type = 'REVERSAL'
+                              AND r.source_account = 'BILL'
+                              AND r.destination_account = 'IP_DEPOSIT'
+                        ), 0)
+                        - COALESCE((
                             SELECT SUM(pr3.refund_amount)
-                            FROM public.payment_refunds pr3
-                            WHERE pr3.bill_id = b.id
+                            FROM public.payment_refunds pr3 WHERE pr3.bill_id = b.id
                         ), 0),
                         0
                     ) AS bill_net_paid,
 
                     GREATEST(
                         b.total_amount - COALESCE((
-                            SELECT SUM(bp6.amount)
+                            SELECT SUM(COALESCE(bp6.bill_applied_amount, bp6.amount))
                             FROM public.bill_payments bp6
                             WHERE bp6.bill_id = b.id
+                        ), 0)
+                        - COALESCE((
+                            SELECT SUM(t.amount) FROM public.patient_advance_transactions t
+                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
+                        ), 0)
+                        + COALESCE((
+                            SELECT SUM(r.amount)
+                            FROM public.patient_advance_transactions r
+                            JOIN public.patient_advance_transactions original
+                              ON original.id = r.related_transaction_id
+                            WHERE original.bill_id = b.id
+                              AND original.transaction_type = 'IP_DEPOSIT_USED'
+                              AND r.transaction_type = 'REVERSAL'
+                              AND r.source_account = 'BILL'
+                              AND r.destination_account = 'IP_DEPOSIT'
                         ), 0),
                         0
                     ) AS bill_outstanding_amount
@@ -407,6 +552,7 @@ def get_payment(
                 LEFT JOIN public.users u
                     ON u.id = bp.created_by
                 WHERE bp.id = %s
+                  AND LOWER(BTRIM(bp.payment_method)) <> 'ip deposit'
                 """,
                 (payment_id,),
             )
@@ -419,7 +565,9 @@ def get_payment(
                     detail="Payment not found.",
                 )
 
-            return serialize_row(dict(row))
+            payment = serialize_row(dict(row))
+            payment["notes"] = _receipt_notes_without_system_allocation_notes(payment.get("notes"))
+            return payment
 
     except HTTPException:
         raise

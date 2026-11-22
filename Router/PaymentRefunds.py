@@ -9,6 +9,7 @@ from psycopg2.extras import RealDictCursor
 
 from Router.Login import get_current_user
 from Utils.billing_helpers import get_db_connection, serialize_row
+from Services import advance_service
 
 router = APIRouter(prefix="/api/payment-refunds", tags=["Payment Refunds"])
 
@@ -70,9 +71,19 @@ def _bill_refund_balance(cursor, bill_id: int, lock=False):
     if not bill:
         return None
     cursor.execute(
-        """SELECT COALESCE(SUM(amount), 0) AS total_paid
-           FROM public.bill_payments WHERE bill_id = %s""",
-        (bill_id,),
+        """SELECT
+               COALESCE((SELECT SUM(COALESCE(bp.bill_applied_amount, bp.amount))
+                         FROM public.bill_payments bp WHERE bp.bill_id = %s), 0)
+               + COALESCE((SELECT SUM(CASE
+                    WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                    WHEN transaction_type = 'REVERSAL'
+                         AND source_account = 'BILL'
+                         AND destination_account = 'IP_DEPOSIT' THEN -amount
+                    ELSE 0 END)
+                    FROM public.patient_advance_transactions
+                    WHERE bill_id = %s AND transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')), 0)
+               AS total_paid""",
+        (bill_id, bill_id),
     )
     paid = Decimal(str(cursor.fetchone()["total_paid"] or 0))
     cursor.execute(
@@ -97,6 +108,40 @@ def _bill_refund_balance(cursor, bill_id: int, lock=False):
         "payment_status": "Paid" if total <= 0 or paid >= total else ("Partially Paid" if paid > 0 else "Unpaid"),
         "refund_status": "Fully Refunded" if refunded > 0 and refunded >= paid else ("Partially Refunded" if refunded > 0 else "Not Refunded"),
     }
+
+
+class CreateAdvanceRefundRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    patient_id: int = Field(gt=0)
+    source: str = Field(pattern="^(GENERAL_ADVANCE|IP_DEPOSIT)$")
+    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    refund_method: str = Field(min_length=1, max_length=50)
+    reason: str = Field(min_length=3, max_length=500)
+    reference_number: Optional[str] = Field(default=None, max_length=150)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    ip_bill_id: Optional[int] = Field(default=None, gt=0)
+
+
+@router.post("/advance", status_code=status.HTTP_201_CREATED)
+def create_advance_refund(payload: CreateAdvanceRefundRequest, current_user: dict = Depends(get_current_user)):
+    user = current_user.get("user", {})
+    if (user.get("permissions") or {}).get("advances.refunds.create") is not True:
+        raise HTTPException(status_code=403, detail="You do not have permission to refund patient advances.")
+    try:
+        created_by = int(user["id"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Unable to identify the authenticated user.") from None
+    return advance_service.refund_patient_advance_balance(
+        patient_id=payload.patient_id,
+        source=payload.source,
+        amount=payload.amount,
+        refund_method=_clean(payload.refund_method, "refund_method"),
+        reason=_clean(payload.reason, "reason"),
+        created_by=created_by,
+        reference_number=payload.reference_number,
+        notes=payload.notes,
+        ip_bill_id=payload.ip_bill_id,
+    )
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -193,7 +238,22 @@ def list_payment_refunds(
                     GREATEST(b.total_amount - COALESCE(payments.total_paid, 0), 0) AS outstanding_amount,
                     GREATEST(COALESCE(payments.total_paid, 0) - COALESCE(refunds.total_refunded, 0), 0) AS net_retained
                 {base}
-                LEFT JOIN (SELECT bill_id, SUM(amount) AS total_paid FROM public.bill_payments GROUP BY bill_id) payments ON payments.bill_id = b.id
+                LEFT JOIN (
+                    SELECT bill_id, SUM(total_paid) AS total_paid FROM (
+                        SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS total_paid
+                        FROM public.bill_payments GROUP BY bill_id
+                        UNION ALL
+                        SELECT bill_id, SUM(CASE
+                            WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                            WHEN transaction_type = 'REVERSAL'
+                                 AND source_account = 'BILL'
+                                 AND destination_account = 'IP_DEPOSIT' THEN -amount
+                            ELSE 0 END) AS total_paid
+                        FROM public.patient_advance_transactions
+                        WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                        GROUP BY bill_id
+                    ) sources GROUP BY bill_id
+                ) payments ON payments.bill_id = b.id
                 LEFT JOIN (SELECT bill_id, SUM(refund_amount) AS total_refunded FROM public.payment_refunds GROUP BY bill_id) refunds ON refunds.bill_id = b.id
                 WHERE {where} ORDER BY pr.created_at DESC, pr.id DESC LIMIT %s OFFSET %s""", params + [page_size, (page-1)*page_size])
             items = [serialize_row(dict(row)) for row in cursor.fetchall()]
@@ -271,7 +331,22 @@ def get_payment_refund_details(refund_id: int = Path(gt=0)):
                     GREATEST(COALESCE(payments.total_paid,0)-COALESCE(refunds.total_refunded,0),0) AS net_retained
                 FROM public.payment_refunds pr JOIN public.bills b ON b.id=pr.bill_id
                 JOIN public.patients p ON p.id=b.patient_db_id LEFT JOIN public.users u ON u.id=pr.created_by
-                LEFT JOIN (SELECT bill_id,SUM(amount) AS total_paid FROM public.bill_payments GROUP BY bill_id) payments ON payments.bill_id=b.id
+                LEFT JOIN (
+                    SELECT bill_id, SUM(total_paid) AS total_paid FROM (
+                        SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS total_paid
+                        FROM public.bill_payments GROUP BY bill_id
+                        UNION ALL
+                        SELECT bill_id, SUM(CASE
+                            WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                            WHEN transaction_type = 'REVERSAL'
+                                 AND source_account = 'BILL'
+                                 AND destination_account = 'IP_DEPOSIT' THEN -amount
+                            ELSE 0 END) AS total_paid
+                        FROM public.patient_advance_transactions
+                        WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                        GROUP BY bill_id
+                    ) sources GROUP BY bill_id
+                ) payments ON payments.bill_id=b.id
                 LEFT JOIN (SELECT bill_id,SUM(refund_amount) AS total_refunded FROM public.payment_refunds GROUP BY bill_id) refunds ON refunds.bill_id=b.id
                 WHERE pr.id=%s""", (refund_id,))
             row = cursor.fetchone()

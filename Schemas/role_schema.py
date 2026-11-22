@@ -48,6 +48,14 @@ ROLE_PERMISSIONS = {
     "refunds.view": "View Payment Refunds",
     "refunds.create": "Create Payment Refunds",
 
+    # Patient Advances
+    "advances.view": "View Patient Advances",
+    "advances.create": "Record Patient Advances",
+    "advances.apply": "Apply Advances and Manage IP Deposits",
+    "advances.refunds.view": "View Advance Refunds",
+    "advances.refunds.create": "Record Advance Refunds",
+    "advances.reports.view": "View Advance Reports",
+
     # Reports
     "reports.view": "View Reports",
     "reports.download": "Download Reports",
@@ -75,6 +83,12 @@ ROLE_PERMISSIONS = {
 # Legacy permission keys were used when patient access was split by OP/IP.
 # Keep existing roles working by mapping either legacy grant to the shared
 # patient-registry permission. New role payloads must use canonical keys.
+LEGACY_ADVANCE_PERMISSION_MAP = {
+    "advances.refunds.view": ("advances.refund",),
+    "advances.refunds.create": ("advances.refund",),
+}
+
+
 LEGACY_PATIENT_PERMISSION_MAP = {
     "patients.view": ("patients.op.view", "patients.ip.view"),
     "patients.create": ("patients.op.create", "patients.ip.create"),
@@ -98,6 +112,14 @@ def normalize_permissions(value: dict | None) -> dict[str, bool]:
     }
 
     for canonical_key, legacy_keys in LEGACY_PATIENT_PERMISSION_MAP.items():
+        normalized[canonical_key] = (
+            normalized[canonical_key]
+            or any(stored.get(key) is True for key in legacy_keys)
+        )
+
+    # Older roles used one permission for both viewing and recording refunds.
+    # Carry that grant forward to both new, separate permissions.
+    for canonical_key, legacy_keys in LEGACY_ADVANCE_PERMISSION_MAP.items():
         normalized[canonical_key] = (
             normalized[canonical_key]
             or any(stored.get(key) is True for key in legacy_keys)

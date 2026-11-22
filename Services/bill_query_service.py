@@ -23,12 +23,15 @@ logger = get_logger(__name__)
 # total_refunded  = refunds recorded against the bill
 # net_paid        = gross_paid - total_refunded
 # outstanding     = total_amount - gross_paid (refunds do not reopen a bill)
-# deposit_balance = net_paid - total_amount (IP bills only)
+# deposit_balance = cash overpayment + unspent advance-ledger IP deposit (IP bills only)
 GROSS_PAID_SQL = "COALESCE(payments.amount_paid, 0)"
 TOTAL_REFUNDED_SQL = "COALESCE(refunds.total_refunds, 0)"
 NET_PAID_SQL = f"({GROSS_PAID_SQL} - {TOTAL_REFUNDED_SQL})"
 OUTSTANDING_SQL = f"GREATEST(COALESCE(b.total_amount, 0) - {GROSS_PAID_SQL}, 0)"
-DEPOSIT_BALANCE_SQL = f"GREATEST({NET_PAID_SQL} - COALESCE(b.total_amount, 0), 0)"
+DEPOSIT_BALANCE_SQL = (
+    f"GREATEST({NET_PAID_SQL} - COALESCE(b.total_amount, 0), 0) "
+    "+ GREATEST(COALESCE(ip_deposit_ledger.balance, 0), 0)"
+)
 
 
 def list_bills_service(
@@ -156,6 +159,8 @@ def list_bills_service(
                         {NET_PAID_SQL} AS amount_paid,
 
                         {OUTSTANDING_SQL} AS outstanding_amount,
+
+                        COALESCE(ip_deposit_ledger.balance, 0) AS ledger_deposit_balance,
 
                         CASE WHEN b.bill_type = 'IP' THEN
                             {DEPOSIT_BALANCE_SQL}
@@ -329,6 +334,8 @@ def get_bill_service(bill_id: int):
 
                         {OUTSTANDING_SQL} AS outstanding_amount,
 
+                        COALESCE(ip_deposit_ledger.balance, 0) AS ledger_deposit_balance,
+
                         CASE WHEN b.bill_type = 'IP' THEN
                             {DEPOSIT_BALANCE_SQL}
                         ELSE 0 END AS deposit_balance,
@@ -374,6 +381,8 @@ def get_bill_service(bill_id: int):
                         receipt_number,
                         bill_id,
                         amount,
+                        COALESCE(bill_applied_amount, amount) AS bill_applied_amount,
+                        COALESCE(deposit_transferred_amount, 0) AS deposit_transferred_amount,
                         payment_date,
                         payment_method,
                         reference_number,
@@ -412,10 +421,19 @@ def get_bill_service(bill_id: int):
                 cursor.execute(
                     """
                     SELECT
-                        COALESCE((SELECT SUM(amount) FROM public.bill_payments WHERE bill_id = %s), 0) AS total_payments,
+                        COALESCE((SELECT SUM(COALESCE(bill_applied_amount, amount)) FROM public.bill_payments WHERE bill_id = %s), 0)
+                        + COALESCE((SELECT SUM(CASE
+                            WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                            WHEN transaction_type = 'REVERSAL'
+                                 AND source_account = 'BILL'
+                                 AND destination_account = 'IP_DEPOSIT' THEN -amount
+                            ELSE 0 END)
+                            FROM public.patient_advance_transactions
+                            WHERE bill_id = %s AND transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')), 0)
+                            AS total_payments,
                         COALESCE((SELECT SUM(refund_amount) FROM public.payment_refunds WHERE bill_id = %s), 0) AS total_refunds
                     """,
-                    (bill_id, bill_id),
+                    (bill_id, bill_id, bill_id),
                 )
                 financials = cursor.fetchone()
                 gross_paid = float(financials["total_payments"] or 0)
@@ -438,8 +456,12 @@ def get_bill_service(bill_id: int):
                     else "Fully Refunded" if refunded >= gross_paid
                     else "Partially Refunded"
                 )
+                # Keep the deposit balance returned by the same BILL_FROM_SQL
+                # calculation used by the IP Bills listing and CSV export.
+                # Recomputing it here from payment totals alone caused the bill
+                # details page to lose advance-to-IP-deposit ledger movements.
                 result["deposit_balance"] = (
-                    max(0.0, net_paid - total_amount)
+                    float(result.get("deposit_balance") or 0)
                     if str(result.get("bill_type", "")).upper() == "IP"
                     else 0.0
                 )
@@ -567,6 +589,7 @@ def stream_bills_csv(
                 COALESCE(payments.amount_paid, 0) AS total_payments,
                 COALESCE(refunds.total_refunds, 0) AS total_refunds,
                 {NET_PAID_SQL} AS net_paid,
+                COALESCE(ip_deposit_ledger.balance, 0) AS ledger_deposit_balance,
                 CASE WHEN b.bill_type = 'IP'
                     THEN {DEPOSIT_BALANCE_SQL}
                     ELSE 0

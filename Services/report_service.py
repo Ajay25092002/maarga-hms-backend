@@ -30,7 +30,7 @@ REPORTS = {
 # total_refunded   = refunds recorded against the bill
 # net_paid         = gross_paid - total_refunded
 # outstanding      = total_amount - gross_paid
-# deposit_balance  = net_paid - total_amount
+# deposit_balance  = retained bill overpayment + unspent advance-ledger IP deposit
 #
 # Refunds affect net_paid, but do not reopen a fully paid bill.
 
@@ -88,10 +88,21 @@ BASE_SELECTS = {
             FROM public.bills b
 
             LEFT JOIN (
-                SELECT
-                    bill_id,
-                    SUM(amount) AS gross_paid
-                FROM public.bill_payments
+                SELECT bill_id, SUM(gross_paid) AS gross_paid
+                FROM (
+                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS gross_paid
+                    FROM public.bill_payments GROUP BY bill_id
+                    UNION ALL
+                    SELECT bill_id, SUM(CASE
+                        WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                        WHEN transaction_type = 'REVERSAL'
+                             AND source_account = 'BILL'
+                             AND destination_account = 'IP_DEPOSIT' THEN -amount
+                        ELSE 0 END) AS gross_paid
+                    FROM public.patient_advance_transactions
+                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    GROUP BY bill_id
+                ) payment_sources
                 GROUP BY bill_id
             ) pay ON pay.bill_id = b.id
 
@@ -256,6 +267,7 @@ BASE_SELECTS = {
             ON p.id = b.patient_db_id
         LEFT JOIN public.users u
             ON u.id = bp.created_by
+        WHERE bp.payment_method NOT IN ('Advance', 'IP Deposit')
     """,
 
     "refunds": """
@@ -310,7 +322,15 @@ BASE_SELECTS = {
                     0
                 ) AS outstanding_amount,
 
-                pay.last_payment
+                pay.last_payment,
+
+                GREATEST(
+                    COALESCE(pay.gross_paid, 0)
+                    - COALESCE(ref.total_refunded, 0)
+                    - COALESCE(b.total_amount, 0),
+                    0
+                )
+                + GREATEST(COALESCE(ipd.balance, 0), 0) AS deposit_balance
 
             FROM public.bills b
 
@@ -318,8 +338,27 @@ BASE_SELECTS = {
                 SELECT
                     bill_id,
                     SUM(amount) AS gross_paid,
-                    MAX(payment_date) AS last_payment
-                FROM public.bill_payments
+                    MAX(last_payment) AS last_payment
+                FROM (
+                    SELECT bill_id,
+                           SUM(COALESCE(bill_applied_amount, amount)) AS amount,
+                           MAX(payment_date) AS last_payment,
+                           'payment' AS source_type
+                    FROM public.bill_payments GROUP BY bill_id
+                    UNION ALL
+                    SELECT bill_id,
+                           SUM(CASE
+                               WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                               WHEN transaction_type = 'REVERSAL'
+                                    AND source_account = 'BILL'
+                                    AND destination_account = 'IP_DEPOSIT' THEN -amount
+                               ELSE 0 END) AS amount,
+                           NULL::timestamptz AS last_payment,
+                           'deposit' AS source_type
+                    FROM public.patient_advance_transactions
+                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    GROUP BY bill_id
+                ) payment_sources
                 GROUP BY bill_id
             ) pay ON pay.bill_id = b.id
 
@@ -330,6 +369,28 @@ BASE_SELECTS = {
                 FROM public.payment_refunds
                 GROUP BY bill_id
             ) ref ON ref.bill_id = b.id
+
+            LEFT JOIN (
+                SELECT
+                    bill_id,
+                    COALESCE(SUM(
+                        CASE
+                            WHEN destination_account = 'IP_DEPOSIT' THEN amount
+                            WHEN source_account = 'IP_DEPOSIT' THEN -amount
+                            ELSE 0
+                        END
+                    ), 0) AS balance
+                FROM public.patient_advance_transactions
+                WHERE bill_id IS NOT NULL
+                  AND transaction_type IN (
+                      'IP_DEPOSIT_TRANSFER',
+                      'IP_DEPOSIT_USED',
+                      'IP_DEPOSIT_REFUND',
+                      'IP_DEPOSIT_RETURN',
+                      'REVERSAL'
+                  )
+                GROUP BY bill_id
+            ) ipd ON ipd.bill_id = b.id
         )
 
         SELECT
@@ -348,6 +409,8 @@ BASE_SELECTS = {
             bf.total_amount AS "Bill Amount",
             bf.gross_paid AS "Amount Paid",
             bf.outstanding_amount AS "Outstanding Amount",
+            CASE WHEN bf.bill_type = 'IP' THEN bf.deposit_balance ELSE 0 END
+                AS "Deposit Balance",
 
             CASE
                 WHEN COALESCE(bf.total_amount, 0) <= 0
@@ -375,7 +438,7 @@ BASE_SELECTS = {
             bi.service_name AS "Service Name",
             bi.service_group_name AS "Service Group",
             SUM(bi.quantity) AS "Quantity",
-            SUM(bi.net_amount) AS "Total Billed Amount",
+            SUM(COALESCE(bi.net_amount, 0) + COALESCE(bi.gst_amount, 0)) AS "Total Billed Amount",
             COUNT(DISTINCT b.id) AS "Number of Bills"
         FROM public.bill_items bi
         JOIN public.bills b
@@ -395,7 +458,7 @@ BASE_SELECTS = {
             COUNT(DISTINCT bi.service_name) AS "Number of Services",
             SUM(bi.quantity) AS "Total Quantity",
             COUNT(DISTINCT b.id) AS "Number of Bills",
-            SUM(bi.net_amount) AS "Total Billed Amount"
+            SUM(COALESCE(bi.net_amount, 0) + COALESCE(bi.gst_amount, 0)) AS "Total Billed Amount"
         FROM public.bill_items bi
         JOIN public.bills b
             ON b.id = bi.bill_id
@@ -524,7 +587,7 @@ def _fetch_accrued_revenue_report(
     params: list[Any] = [start_date, end_date]
 
     bill_type = filters.get("bill_type")
-    if based_on == "bill-wise" and bill_type:
+    if bill_type:
         item_filters.append("b.bill_type = %s")
         params.append(str(bill_type).upper())
 
@@ -541,6 +604,7 @@ def _fetch_accrued_revenue_report(
                     bi.amount,
                     bi.discount_amount,
                     bi.net_amount,
+                    bi.gst_amount,
                     b.bill_number,
                     b.bill_type,
                     b.op_number,
@@ -576,7 +640,9 @@ def _fetch_accrued_revenue_report(
                 COUNT(*) AS "Service Item Count",
                 COALESCE(SUM(amount), 0) AS "Amount",
                 COALESCE(SUM(discount_amount), 0) AS "Discount",
-                COALESCE(SUM(net_amount), 0) AS "Net Amount"
+                COALESCE(SUM(net_amount), 0) AS "Accrued Revenue (Excl. GST)",
+                COALESCE(SUM(gst_amount), 0) AS "GST on Accrued Revenue",
+                COALESCE(SUM(COALESCE(net_amount, 0) + COALESCE(gst_amount, 0)), 0) AS "Accrued Value (Incl. GST)"
             FROM service_items
             GROUP BY
                 bill_id, bill_number, bill_type, op_number, ip_number,
@@ -592,6 +658,7 @@ def _fetch_accrued_revenue_report(
                     bi.amount,
                     bi.discount_amount,
                     bi.net_amount,
+                    bi.gst_amount,
                     b.bill_number,
                     p.id AS patient_db_id,
                     p.patient_id,
@@ -613,7 +680,9 @@ def _fetch_accrued_revenue_report(
                 STRING_AGG(DISTINCT bill_number, ', ' ORDER BY bill_number) AS "Bill Numbers",
                 COALESCE(SUM(amount), 0) AS "Amount",
                 COALESCE(SUM(discount_amount), 0) AS "Discount",
-                COALESCE(SUM(net_amount), 0) AS "Net Amount"
+                COALESCE(SUM(net_amount), 0) AS "Accrued Revenue (Excl. GST)",
+                COALESCE(SUM(gst_amount), 0) AS "GST on Accrued Revenue",
+                COALESCE(SUM(COALESCE(net_amount, 0) + COALESCE(gst_amount, 0)), 0) AS "Accrued Value (Incl. GST)"
             FROM service_items
             GROUP BY patient_db_id, patient_id, patient_name, mobile, gender
         """
@@ -636,7 +705,9 @@ def _fetch_accrued_revenue_report(
                     COUNT(*) AS total,
                     COALESCE(SUM("Amount"), 0) AS amount,
                     COALESCE(SUM("Discount"), 0) AS discount,
-                    COALESCE(SUM("Net Amount"), 0) AS net_amount
+                    COALESCE(SUM("Accrued Revenue (Excl. GST)"), 0) AS accrued_revenue_excl_gst,
+                    COALESCE(SUM("GST on Accrued Revenue"), 0) AS gst_on_accrued_revenue,
+                    COALESCE(SUM("Accrued Value (Incl. GST)"), 0) AS accrued_value_incl_gst
                 FROM ({filtered_query}) accrued_rows
             """
             cursor.execute(summary_query, query_params)
@@ -645,7 +716,9 @@ def _fetch_accrued_revenue_report(
             totals = {
                 "Amount": round(float(summary["amount"] or 0), 2),
                 "Discount": round(float(summary["discount"] or 0), 2),
-                "Net Amount": round(float(summary["net_amount"] or 0), 2),
+                "Accrued Revenue (Excl. GST)": round(float(summary["accrued_revenue_excl_gst"] or 0), 2),
+                "GST on Accrued Revenue": round(float(summary["gst_on_accrued_revenue"] or 0), 2),
+                "Accrued Value (Incl. GST)": round(float(summary["accrued_value_incl_gst"] or 0), 2),
             }
 
             data_query = filtered_query + " ORDER BY report_date DESC NULLS LAST"
@@ -1020,7 +1093,7 @@ def _build_streaming_report_query(report_type: str, filters: dict[str, Any]):
         item_filters = ["bi.service_date >= %s::date", "bi.service_date < %s::date"]
         params = [start_date, end_date]
         bill_type = filters.get("bill_type")
-        if based_on == "bill-wise" and bill_type:
+        if bill_type:
             item_filters.append("b.bill_type = %s")
             params.append(str(bill_type).upper())
         item_where = " AND ".join(item_filters)
@@ -1028,7 +1101,7 @@ def _build_streaming_report_query(report_type: str, filters: dict[str, Any]):
             base = f"""
                 WITH service_items AS (
                     SELECT bi.bill_id, bi.service_date, bi.service_name,
-                        bi.amount, bi.discount_amount, bi.net_amount,
+                        bi.amount, bi.discount_amount, bi.net_amount, bi.gst_amount,
                         b.bill_number, b.bill_type, b.op_number, b.ip_number,
                         b.bill_date, b.admission_date, b.discharge_date,
                         p.patient_id, p.name AS patient_name, p.mobile, p.gender
@@ -1048,7 +1121,9 @@ def _build_streaming_report_query(report_type: str, filters: dict[str, Any]):
                     COUNT(*) AS "Service Item Count",
                     COALESCE(SUM(amount), 0) AS "Amount",
                     COALESCE(SUM(discount_amount), 0) AS "Discount",
-                    COALESCE(SUM(net_amount), 0) AS "Net Amount"
+                    COALESCE(SUM(net_amount), 0) AS "Accrued Revenue (Excl. GST)",
+                    COALESCE(SUM(gst_amount), 0) AS "GST on Accrued Revenue",
+                    COALESCE(SUM(COALESCE(net_amount, 0) + COALESCE(gst_amount, 0)), 0) AS "Accrued Value (Incl. GST)"
                 FROM service_items
                 GROUP BY bill_id, bill_number, bill_type, op_number, ip_number,
                     patient_id, patient_name, mobile, gender, bill_date, admission_date, discharge_date
@@ -1056,7 +1131,7 @@ def _build_streaming_report_query(report_type: str, filters: dict[str, Any]):
         else:
             base = f"""
                 WITH service_items AS (
-                    SELECT bi.bill_id, bi.service_date, bi.amount, bi.discount_amount, bi.net_amount,
+                    SELECT bi.bill_id, bi.service_date, bi.amount, bi.discount_amount, bi.net_amount, bi.gst_amount,
                         b.bill_number, p.id AS patient_db_id, p.patient_id,
                         p.name AS patient_name, p.mobile, p.gender
                     FROM public.bill_items bi
@@ -1071,7 +1146,9 @@ def _build_streaming_report_query(report_type: str, filters: dict[str, Any]):
                     STRING_AGG(DISTINCT bill_number, ', ' ORDER BY bill_number) AS "Bill Numbers",
                     COALESCE(SUM(amount), 0) AS "Amount",
                     COALESCE(SUM(discount_amount), 0) AS "Discount",
-                    COALESCE(SUM(net_amount), 0) AS "Net Amount"
+                    COALESCE(SUM(net_amount), 0) AS "Accrued Revenue (Excl. GST)",
+                    COALESCE(SUM(gst_amount), 0) AS "GST on Accrued Revenue",
+                    COALESCE(SUM(COALESCE(net_amount, 0) + COALESCE(gst_amount, 0)), 0) AS "Accrued Value (Incl. GST)"
                 FROM service_items
                 GROUP BY patient_db_id, patient_id, patient_name, mobile, gender
             """
@@ -1171,7 +1248,9 @@ def stream_report_csv(report_type: str, filters: dict[str, Any]):
             summary_query = f"""
                 SELECT COALESCE(SUM("Amount"), 0) AS amount,
                        COALESCE(SUM("Discount"), 0) AS discount,
-                       COALESCE(SUM("Net Amount"), 0) AS net_amount
+                       COALESCE(SUM("Accrued Revenue (Excl. GST)"), 0) AS accrued_revenue_excl_gst,
+                    COALESCE(SUM("GST on Accrued Revenue"), 0) AS gst_on_accrued_revenue,
+                    COALESCE(SUM("Accrued Value (Incl. GST)"), 0) AS accrued_value_incl_gst
                 FROM ({query}) accrued_rows
             """
             with connection.cursor() as summary_cursor:
@@ -1209,7 +1288,9 @@ def stream_report_csv(report_type: str, filters: dict[str, Any]):
             total_row[columns[0]] = "MONTHLY TOTAL"
             total_row["Amount"] = accrued_totals["amount"] or 0
             total_row["Discount"] = accrued_totals["discount"] or 0
-            total_row["Net Amount"] = accrued_totals["net_amount"] or 0
+            total_row["Accrued Revenue (Excl. GST)"] = accrued_totals["accrued_revenue_excl_gst"] or 0
+            total_row["GST on Accrued Revenue"] = accrued_totals["gst_on_accrued_revenue"] or 0
+            total_row["Accrued Value (Incl. GST)"] = accrued_totals["accrued_value_incl_gst"] or 0
             yield csv_line([_csv_cell(total_row.get(column), column) for column in columns])
         cursor.close()
     finally:

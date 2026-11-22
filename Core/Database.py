@@ -893,6 +893,287 @@ def initialize_database():
                     );
                 """)
 
+                # Keep the full Advance amount on its payment receipt while
+                # tracking only the portion applied to the bill for balance
+                # calculations. NULL preserves legacy/direct-payment behavior.
+                cursor.execute("""
+                    ALTER TABLE public.bill_payments
+                    ADD COLUMN IF NOT EXISTS bill_applied_amount NUMERIC(12, 2),
+                    ADD COLUMN IF NOT EXISTS deposit_transferred_amount NUMERIC(12, 2);
+                """)
+
+
+                # ==========================================================
+                # PATIENT ADVANCE RECEIPT SEQUENCE
+                # ==========================================================
+                cursor.execute("""
+                    CREATE SEQUENCE IF NOT EXISTS public.patient_advance_receipt_seq
+                    AS BIGINT START WITH 1 INCREMENT BY 1;
+                """)
+
+
+                # ==========================================================
+                # PATIENT ADVANCE TRANSACTION NUMBER SEQUENCE
+                # Shared by all advance-ledger movements (ATN-000001...).
+                # ==========================================================
+                cursor.execute("""
+                    CREATE SEQUENCE IF NOT EXISTS
+                        public.patient_advance_transaction_number_seq
+                    AS BIGINT START WITH 1 INCREMENT BY 1;
+                """)
+
+
+                # ==========================================================
+                # PATIENT ADVANCES
+                # Stores advance collections independently of bills.
+                # ==========================================================
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS public.patient_advances (
+                        id BIGSERIAL PRIMARY KEY,
+
+                        patient_id BIGINT NOT NULL
+                            REFERENCES public.patients(id)
+                            ON DELETE RESTRICT,
+
+                        receipt_number VARCHAR(30) NOT NULL UNIQUE
+                            DEFAULT (
+                                'ADV-' || LPAD(
+                                    NEXTVAL(
+                                        'public.patient_advance_receipt_seq'
+                                    )::TEXT,
+                                    6,
+                                    '0'
+                                )
+                            ),
+
+                        amount NUMERIC(12, 2) NOT NULL
+                            CHECK (amount > 0),
+
+                        payment_method VARCHAR(50) NOT NULL,
+
+                        reference_number VARCHAR(150),
+
+                        notes TEXT,
+
+                        collected_by BIGINT
+                            REFERENCES public.users(id)
+                            ON DELETE SET NULL,
+
+                        collected_at TIMESTAMPTZ NOT NULL
+                            DEFAULT CURRENT_TIMESTAMP,
+
+                        created_at TIMESTAMPTZ NOT NULL
+                            DEFAULT CURRENT_TIMESTAMP,
+
+                        CONSTRAINT patient_advances_payment_method_not_blank
+                            CHECK (LENGTH(TRIM(payment_method)) > 0)
+                    );
+                """)
+
+
+                # ==========================================================
+                # PATIENT ADVANCE TRANSACTIONS
+                # Tracks advance utilization, IP deposits, refunds and reversals.
+                # ==========================================================
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS public.patient_advance_transactions (
+                        id BIGSERIAL PRIMARY KEY,
+
+                        transaction_number VARCHAR(30) NOT NULL
+                            DEFAULT (
+                                'ATN-' || LPAD(
+                                    NEXTVAL(
+                                        'public.patient_advance_transaction_number_seq'
+                                    )::TEXT,
+                                    6,
+                                    '0'
+                                )
+                            ),
+
+                        advance_id BIGINT NOT NULL
+                            REFERENCES public.patient_advances(id)
+                            ON DELETE RESTRICT,
+
+                        transaction_type VARCHAR(40) NOT NULL
+                            CHECK (transaction_type IN (
+                                'OP_BILL_PAYMENT',
+                                'IP_DEPOSIT_TRANSFER',
+                                'IP_DEPOSIT_USED',
+                                'ADVANCE_REFUND',
+                                'IP_DEPOSIT_REFUND',
+                                'IP_DEPOSIT_RETURN',
+                                'REVERSAL'
+                            )),
+
+                        amount NUMERIC(12, 2) NOT NULL
+                            CHECK (amount > 0),
+
+                        source_account VARCHAR(30) NOT NULL
+                            CHECK (source_account IN (
+                                'GENERAL_ADVANCE',
+                                'IP_DEPOSIT',
+                                'BILL',
+                                'PATIENT'
+                            )),
+
+                        destination_account VARCHAR(30) NOT NULL
+                            CHECK (destination_account IN (
+                                'GENERAL_ADVANCE',
+                                'IP_DEPOSIT',
+                                'BILL',
+                                'PATIENT'
+                            )),
+
+                        bill_id BIGINT
+                            REFERENCES public.bills(id)
+                            ON DELETE RESTRICT,
+
+                        related_transaction_id BIGINT
+                            REFERENCES public.patient_advance_transactions(id)
+                            ON DELETE RESTRICT,
+
+                        reference_number VARCHAR(150),
+
+                        refund_method VARCHAR(50),
+
+                        refund_reason TEXT,
+
+                        notes TEXT,
+
+                        created_by BIGINT
+                            REFERENCES public.users(id)
+                            ON DELETE SET NULL,
+
+                        created_at TIMESTAMPTZ NOT NULL
+                            DEFAULT CURRENT_TIMESTAMP,
+
+                        CONSTRAINT patient_advance_valid_movement
+                            CHECK (source_account <> destination_account),
+
+                        CONSTRAINT patient_advance_transaction_mapping
+                            CHECK (
+                                (
+                                    transaction_type = 'OP_BILL_PAYMENT'
+                                    AND source_account = 'GENERAL_ADVANCE'
+                                    AND destination_account = 'BILL'
+                                    AND bill_id IS NOT NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'IP_DEPOSIT_TRANSFER'
+                                    AND source_account = 'GENERAL_ADVANCE'
+                                    AND destination_account = 'IP_DEPOSIT'
+                                    AND bill_id IS NOT NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'IP_DEPOSIT_USED'
+                                    AND source_account = 'IP_DEPOSIT'
+                                    AND destination_account = 'BILL'
+                                    AND bill_id IS NOT NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'ADVANCE_REFUND'
+                                    AND source_account = 'GENERAL_ADVANCE'
+                                    AND destination_account = 'PATIENT'
+                                    AND bill_id IS NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'IP_DEPOSIT_REFUND'
+                                    AND source_account = 'IP_DEPOSIT'
+                                    AND destination_account = 'PATIENT'
+                                    AND bill_id IS NOT NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'IP_DEPOSIT_RETURN'
+                                    AND source_account = 'IP_DEPOSIT'
+                                    AND destination_account = 'GENERAL_ADVANCE'
+                                    AND bill_id IS NOT NULL
+                                )
+                                OR
+                                (
+                                    transaction_type = 'REVERSAL'
+                                    AND related_transaction_id IS NOT NULL
+                                )
+                            ),
+
+                        CONSTRAINT patient_advance_reversal_reference
+                            CHECK (
+                                (
+                                    transaction_type = 'REVERSAL'
+                                    AND related_transaction_id IS NOT NULL
+                                    AND related_transaction_id <> id
+                                )
+                                OR
+                                (
+                                    transaction_type <> 'REVERSAL'
+                                    AND related_transaction_id IS NULL
+                                )
+                            )
+                    );
+                """)
+
+                # Upgrade existing installations with the shared ATN number.
+                # Fresh installations already receive this column from CREATE TABLE.
+                cursor.execute("""
+                    ALTER TABLE public.patient_advance_transactions
+                    ADD COLUMN IF NOT EXISTS transaction_number VARCHAR(30);
+                """)
+                cursor.execute("""
+                    UPDATE public.patient_advance_transactions
+                    SET transaction_number = 'ATN-' || LPAD(
+                        NEXTVAL('public.patient_advance_transaction_number_seq')::TEXT,
+                        6, '0'
+                    )
+                    WHERE transaction_number IS NULL;
+                """)
+                cursor.execute("""
+                    SELECT setval(
+                        'public.patient_advance_transaction_number_seq',
+                        GREATEST(
+                            (
+                                SELECT COALESCE(
+                                    MAX(SUBSTRING(transaction_number FROM 5)::BIGINT),
+                                    0
+                                ) + 1
+                                FROM public.patient_advance_transactions
+                            ),
+                            (
+                                SELECT last_value + CASE WHEN is_called THEN 1 ELSE 0 END
+                                FROM public.patient_advance_transaction_number_seq
+                            )
+                        ),
+                        false
+                    );
+                """)
+                cursor.execute("""
+                    ALTER TABLE public.patient_advance_transactions
+                    ALTER COLUMN transaction_number SET DEFAULT (
+                        'ATN-' || LPAD(
+                            NEXTVAL('public.patient_advance_transaction_number_seq')::TEXT,
+                            6, '0'
+                        )
+                    );
+                """)
+                cursor.execute("""
+                    ALTER TABLE public.patient_advance_transactions
+                    ALTER COLUMN transaction_number SET NOT NULL;
+                """)
+                cursor.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS
+                    uq_patient_advance_transaction_number
+                    ON public.patient_advance_transactions(transaction_number);
+                """)
+
+                # Add dedicated refund metadata columns to existing installations.
+                cursor.execute("""
+                    ALTER TABLE public.patient_advance_transactions
+                    ADD COLUMN IF NOT EXISTS refund_method VARCHAR(50),
+                    ADD COLUMN IF NOT EXISTS refund_reason TEXT;
+                """)
 
 
                 # ==========================================================
@@ -1097,6 +1378,56 @@ def initialize_database():
                     ON public.users(is_active);
 
                 """)
+
+
+
+                # ==========================================================
+                # PATIENT ADVANCE INDEXES
+                # ==========================================================
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advances_patient_id
+                    ON public.patient_advances(patient_id);
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advances_collected_at
+                    ON public.patient_advances(collected_at DESC);
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advances_collected_by
+                    ON public.patient_advances(collected_by);
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advance_transactions_advance
+                    ON public.patient_advance_transactions(advance_id, created_at DESC);
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advance_transactions_bill
+                    ON public.patient_advance_transactions(bill_id)
+                    WHERE bill_id IS NOT NULL;
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advance_transactions_type_date
+                    ON public.patient_advance_transactions(transaction_type, created_at DESC);
+                """)
+
+                cursor.execute("""
+                    CREATE INDEX IF NOT EXISTS idx_patient_advance_transactions_created_by
+                    ON public.patient_advance_transactions(created_by)
+                    WHERE created_by IS NOT NULL;
+                """)
+
+                cursor.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_patient_advance_transaction_reversal
+                    ON public.patient_advance_transactions(related_transaction_id)
+                    WHERE transaction_type = 'REVERSAL';
+                """)
+
 
                 # ==========================================================
                 # BILL AUDIT HISTORY

@@ -63,6 +63,12 @@ def ensure_payment_table(cursor):
     """)
 
     cursor.execute("""
+        ALTER TABLE public.bill_payments
+        ADD COLUMN IF NOT EXISTS bill_applied_amount NUMERIC(12, 2),
+        ADD COLUMN IF NOT EXISTS deposit_transferred_amount NUMERIC(12, 2);
+    """)
+
+    cursor.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS
             uq_bill_payments_receipt_number
         ON public.bill_payments (receipt_number);
@@ -230,13 +236,28 @@ BILL_FROM_SQL = """
         ON updater.id = b.updated_by
 
     LEFT JOIN (
-        SELECT
-            bill_id,
-            SUM(amount) AS amount_paid
-        FROM public.bill_payments
+        SELECT bill_id, SUM(amount_paid) AS amount_paid
+        FROM (
+            SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
+            FROM public.bill_payments
+            GROUP BY bill_id
+            UNION ALL
+            SELECT bill_id,
+                   SUM(CASE
+                       WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
+                       WHEN transaction_type = 'REVERSAL'
+                            AND source_account = 'BILL'
+                            AND destination_account = 'IP_DEPOSIT' THEN -amount
+                       ELSE 0
+                   END) AS amount_paid
+            FROM public.patient_advance_transactions
+            WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+            GROUP BY bill_id
+        ) settlement_sources
         GROUP BY bill_id
     ) payments
         ON payments.bill_id = b.id
+
 
     LEFT JOIN (
         SELECT
@@ -246,6 +267,29 @@ BILL_FROM_SQL = """
         GROUP BY bill_id
     ) refunds
         ON refunds.bill_id = b.id
+
+    LEFT JOIN (
+        SELECT
+            t.bill_id,
+            COALESCE(SUM(
+                CASE
+                    WHEN t.destination_account = 'IP_DEPOSIT' THEN t.amount
+                    WHEN t.source_account = 'IP_DEPOSIT' THEN -t.amount
+                    ELSE 0
+                END
+            ), 0) AS balance
+        FROM public.patient_advance_transactions AS t
+        WHERE t.bill_id IS NOT NULL
+          AND t.transaction_type IN (
+              'IP_DEPOSIT_TRANSFER',
+              'IP_DEPOSIT_USED',
+              'IP_DEPOSIT_REFUND',
+              'IP_DEPOSIT_RETURN',
+              'REVERSAL'
+          )
+        GROUP BY t.bill_id
+    ) ip_deposit_ledger
+        ON ip_deposit_ledger.bill_id = b.id
 """
 
 

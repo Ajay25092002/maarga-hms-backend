@@ -21,6 +21,7 @@ from Router.PricingImport import router as pricing_import_router
 from Router.PaymentRefunds import router as payment_refunds_router
 from Router.Reports import router as reports_router
 from Router.Sponsors import router as sponsors_router
+from Router.Advances import router as advances_router
 
 
 
@@ -78,6 +79,7 @@ app.include_router(pricing_import_router)
 app.include_router(payment_refunds_router)
 app.include_router(reports_router)
 app.include_router(sponsors_router)
+app.include_router(advances_router)
 
 
 app.include_router(billing_price_resolution_router)

@@ -905,7 +905,7 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                 #     raise HTTPException(status_code=409, detail="This IP bill cannot be edited after the discharge date has been recorded.")
                 # if str(bill.get("bill_type") or "").upper() == "OP":
                 #     cursor.execute(
-                #         "SELECT COALESCE(SUM(amount), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
+                #         "SELECT COALESCE(SUM(COALESCE(bill_applied_amount, amount)), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
                 #         (bill_id,),
                 #     )
                 #     gross_paid_for_lock = Decimal(str(cursor.fetchone()["gross_paid"] or 0))
@@ -927,7 +927,7 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
 
                 if str(bill.get("bill_type") or "").upper() == "OP":
                     cursor.execute(
-                        "SELECT COALESCE(SUM(amount), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
+                        "SELECT COALESCE(SUM(COALESCE(bill_applied_amount, amount)), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
                         (bill_id,),
                     )
                     gross_paid_for_lock = Decimal(str(cursor.fetchone()["gross_paid"] or 0))
@@ -947,7 +947,7 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                 cursor.execute(
                     """
                     SELECT
-                        COALESCE((SELECT SUM(amount) FROM public.bill_payments WHERE bill_id = %s), 0) AS gross_paid,
+                        COALESCE((SELECT SUM(COALESCE(bill_applied_amount, amount)) FROM public.bill_payments WHERE bill_id = %s), 0) AS gross_paid,
                         COALESCE((SELECT SUM(refund_amount) FROM public.payment_refunds WHERE bill_id = %s), 0) AS total_refunded
                     """,
                     (bill_id, bill_id),
@@ -1159,6 +1159,17 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                           item["service_name"], item["service_group_name"], item["service_date"], item["special_note"],
                           item["room_type_id"], item["room_type_name"], item["bed_number"], item["rate"],
                           item["quantity"], item["amount"], item["discount_amount"], item["net_amount"], item["gst_amount"]))
+                auto_deposit_result = {"amount_used": 0.0, "allocations": []}
+                if str(bill.get("bill_type") or "").upper() == "IP":
+                    from Services.advance_service import auto_apply_ip_deposit_to_bill
+                    auto_deposit_result = auto_apply_ip_deposit_to_bill(
+                        cursor,
+                        bill_id,
+                        bill["patient_db_id"],
+                        updated_by,
+                        notes=None,
+                    )
+
                 new_items_for_audit = fetch_bill_items_for_audit(cursor, bill_id)
                 write_bill_audit(
                     cursor,
@@ -1187,6 +1198,7 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                 from Utils.billing_helpers import get_bill_items
                 result = serialize_row(dict(updated_bill))
                 result["items"] = get_bill_items(cursor, bill_id)
+                result["auto_ip_deposit_used"] = auto_deposit_result
                 # updated_by and updated_at are persisted on public.bills and
                 # included in the returned bill row.
                 return result
@@ -1378,6 +1390,15 @@ def add_nurse_ip_service(
                     """,
                     (subtotal, total, updated_by, bill_id),
                 )
+                from Services.advance_service import auto_apply_ip_deposit_to_bill
+                auto_deposit_result = auto_apply_ip_deposit_to_bill(
+                    cursor,
+                    bill_id,
+                    bill["patient_db_id"],
+                    updated_by,
+                    notes=None,
+                )
+
                 cursor.execute("SELECT * FROM public.bill_items WHERE id = %s", (item_id,))
                 added_item_for_audit = dict(cursor.fetchone())
                 write_bill_audit(
@@ -1418,6 +1439,7 @@ def add_nurse_ip_service(
                     "rate": float(rate_value),
                     "special_note": note,
                     "total_amount": float(total),
+                    "auto_ip_deposit_used": auto_deposit_result,
                 }
     except HTTPException:
         raise

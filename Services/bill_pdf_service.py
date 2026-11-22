@@ -1373,7 +1373,7 @@ def _generate_bill_pdf(bill_id: int, expected_type: str) -> Response:
             [_p("Total Payments :", styles["normal"]), _p(f"{total_payments:,.2f}", styles["normal"])],
             [_p("Total Refunds :", styles["normal"]), _p(f"{total_refunds:,.2f}", styles["normal"])],
             [_p("Net Paid Amount :", styles["bold"]), _p(f"{net_paid:,.2f}", styles["bold"])],
-            *([[ _p("Deposit Balance :", styles["bold"]), _p(f"{max(0.0, net_paid - net_total):,.2f}", styles["bold"]) ]] if not is_op else []),
+            *([[ _p("Deposit Balance :", styles["bold"]), _p(f"{_money(bill.get('deposit_balance')):,.2f}", styles["bold"]) ]] if not is_op else []),
             [_p("Balance :", styles["bold"]), _p(f"{balance:,.2f}", styles["bold"])],
             [
                 _p("Remarks:", styles["normal"]),

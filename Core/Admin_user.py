@@ -42,6 +42,13 @@ ADMIN_PERMISSIONS = {
     "refunds.view": True,
     "refunds.create": True,
 
+    "advances.view": True,
+    "advances.create": True,
+    "advances.apply": True,
+    "advances.refunds.view": True,
+    "advances.refunds.create": True,
+    "advances.reports.view": True,
+
     "reports.view": True,
     "reports.download": True,
 
@@ -161,7 +168,15 @@ def create_initial_admin():
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                     """,
-                    (Json({"bills.history.view": True}), existing_admin_role["id"]),
+                    (Json({
+                        "bills.history.view": True,
+                        "advances.view": True,
+                        "advances.create": True,
+                        "advances.apply": True,
+                        "advances.refunds.view": True,
+    "advances.refunds.create": True,
+                        "advances.reports.view": True,
+                    }), existing_admin_role["id"]),
                 )
                 cursor.execute(
                     """
