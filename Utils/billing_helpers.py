@@ -61,13 +61,6 @@ def ensure_payment_table(cursor):
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
     """)
-
-    cursor.execute("""
-        ALTER TABLE public.bill_payments
-        ADD COLUMN IF NOT EXISTS bill_applied_amount NUMERIC(12, 2),
-        ADD COLUMN IF NOT EXISTS deposit_transferred_amount NUMERIC(12, 2);
-    """)
-
     cursor.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS
             uq_bill_payments_receipt_number
@@ -238,20 +231,13 @@ BILL_FROM_SQL = """
     LEFT JOIN (
         SELECT bill_id, SUM(amount_paid) AS amount_paid
         FROM (
-            SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
+            SELECT bill_id, SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END) AS amount_paid
             FROM public.bill_payments
             GROUP BY bill_id
             UNION ALL
-            SELECT bill_id,
-                   SUM(CASE
-                       WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
-                       WHEN transaction_type = 'REVERSAL'
-                            AND source_account = 'BILL'
-                            AND destination_account = 'IP_DEPOSIT' THEN -amount
-                       ELSE 0
-                   END) AS amount_paid
+            SELECT bill_id, SUM(amount) AS amount_paid
             FROM public.patient_advance_transactions
-            WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+            WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
             GROUP BY bill_id
         ) settlement_sources
         GROUP BY bill_id
@@ -281,11 +267,8 @@ BILL_FROM_SQL = """
         FROM public.patient_advance_transactions AS t
         WHERE t.bill_id IS NOT NULL
           AND t.transaction_type IN (
-              'IP_DEPOSIT_TRANSFER',
-              'IP_DEPOSIT_USED',
               'IP_DEPOSIT_REFUND',
-              'IP_DEPOSIT_RETURN',
-              'REVERSAL'
+              'IP_DEPOSIT_RETURN'
           )
         GROUP BY t.bill_id
     ) ip_deposit_ledger

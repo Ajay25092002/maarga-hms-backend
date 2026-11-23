@@ -90,17 +90,12 @@ BASE_SELECTS = {
             LEFT JOIN (
                 SELECT bill_id, SUM(gross_paid) AS gross_paid
                 FROM (
-                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS gross_paid
+                    SELECT bill_id, SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END) AS gross_paid
                     FROM public.bill_payments GROUP BY bill_id
                     UNION ALL
-                    SELECT bill_id, SUM(CASE
-                        WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
-                        WHEN transaction_type = 'REVERSAL'
-                             AND source_account = 'BILL'
-                             AND destination_account = 'IP_DEPOSIT' THEN -amount
-                        ELSE 0 END) AS gross_paid
+                    SELECT bill_id, SUM(CASE WHEN transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER') THEN amount ELSE 0 END) AS gross_paid
                     FROM public.patient_advance_transactions
-                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                     GROUP BY bill_id
                 ) payment_sources
                 GROUP BY bill_id
@@ -327,10 +322,10 @@ BASE_SELECTS = {
                 GREATEST(
                     COALESCE(pay.gross_paid, 0)
                     - COALESCE(ref.total_refunded, 0)
-                    - COALESCE(b.total_amount, 0),
+                    - COALESCE(b.total_amount, 0)
+                    + COALESCE(ipd.balance, 0),
                     0
-                )
-                + GREATEST(COALESCE(ipd.balance, 0), 0) AS deposit_balance
+                ) AS deposit_balance
 
             FROM public.bills b
 
@@ -341,22 +336,17 @@ BASE_SELECTS = {
                     MAX(last_payment) AS last_payment
                 FROM (
                     SELECT bill_id,
-                           SUM(COALESCE(bill_applied_amount, amount)) AS amount,
+                           SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END) AS amount,
                            MAX(payment_date) AS last_payment,
                            'payment' AS source_type
                     FROM public.bill_payments GROUP BY bill_id
                     UNION ALL
                     SELECT bill_id,
-                           SUM(CASE
-                               WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
-                               WHEN transaction_type = 'REVERSAL'
-                                    AND source_account = 'BILL'
-                                    AND destination_account = 'IP_DEPOSIT' THEN -amount
-                               ELSE 0 END) AS amount,
+                           SUM(CASE WHEN transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER') THEN amount ELSE 0 END) AS amount,
                            NULL::timestamptz AS last_payment,
                            'deposit' AS source_type
                     FROM public.patient_advance_transactions
-                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                     GROUP BY bill_id
                 ) payment_sources
                 GROUP BY bill_id
@@ -383,11 +373,8 @@ BASE_SELECTS = {
                 FROM public.patient_advance_transactions
                 WHERE bill_id IS NOT NULL
                   AND transaction_type IN (
-                      'IP_DEPOSIT_TRANSFER',
-                      'IP_DEPOSIT_USED',
                       'IP_DEPOSIT_REFUND',
-                      'IP_DEPOSIT_RETURN',
-                      'REVERSAL'
+                      'IP_DEPOSIT_RETURN'
                   )
                 GROUP BY bill_id
             ) ipd ON ipd.bill_id = b.id

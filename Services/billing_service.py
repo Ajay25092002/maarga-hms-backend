@@ -905,7 +905,7 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                 #     raise HTTPException(status_code=409, detail="This IP bill cannot be edited after the discharge date has been recorded.")
                 # if str(bill.get("bill_type") or "").upper() == "OP":
                 #     cursor.execute(
-                #         "SELECT COALESCE(SUM(COALESCE(bill_applied_amount, amount)), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
+                #         "SELECT COALESCE(SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
                 #         (bill_id,),
                 #     )
                 #     gross_paid_for_lock = Decimal(str(cursor.fetchone()["gross_paid"] or 0))
@@ -927,8 +927,19 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
 
                 if str(bill.get("bill_type") or "").upper() == "OP":
                     cursor.execute(
-                        "SELECT COALESCE(SUM(COALESCE(bill_applied_amount, amount)), 0) AS gross_paid FROM public.bill_payments WHERE bill_id = %s",
-                        (bill_id,),
+                        """
+                        SELECT
+                            COALESCE((SELECT SUM(amount)
+                                      FROM public.bill_payments
+                                      WHERE bill_id = %s
+                                        AND COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')), 0)
+                            + COALESCE((SELECT SUM(CASE WHEN transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER') THEN amount ELSE 0 END)
+                                FROM public.patient_advance_transactions
+                                WHERE bill_id = %s
+                                  AND transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')), 0)
+                            AS gross_paid
+                        """,
+                        (bill_id, bill_id),
                     )
                     gross_paid_for_lock = Decimal(str(cursor.fetchone()["gross_paid"] or 0))
                     bill_total_for_lock = Decimal(str(bill.get("total_amount") or 0))
@@ -947,10 +958,19 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                 cursor.execute(
                     """
                     SELECT
-                        COALESCE((SELECT SUM(COALESCE(bill_applied_amount, amount)) FROM public.bill_payments WHERE bill_id = %s), 0) AS gross_paid,
+                        (
+                            COALESCE((SELECT SUM(amount)
+                                      FROM public.bill_payments
+                                      WHERE bill_id = %s
+                                        AND COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')), 0)
+                            + COALESCE((SELECT SUM(CASE WHEN transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER') THEN amount ELSE 0 END)
+                                FROM public.patient_advance_transactions
+                                WHERE bill_id = %s
+                                  AND transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')), 0)
+                        ) AS gross_paid,
                         COALESCE((SELECT SUM(refund_amount) FROM public.payment_refunds WHERE bill_id = %s), 0) AS total_refunded
                     """,
-                    (bill_id, bill_id),
+                    (bill_id, bill_id, bill_id),
                 )
                 financials = cursor.fetchone()
                 gross_paid = Decimal(str(financials["gross_paid"] or 0))

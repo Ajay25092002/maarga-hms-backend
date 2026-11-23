@@ -893,17 +893,7 @@ def initialize_database():
                     );
                 """)
 
-                # Keep the full Advance amount on its payment receipt while
-                # tracking only the portion applied to the bill for balance
-                # calculations. NULL preserves legacy/direct-payment behavior.
-                cursor.execute("""
-                    ALTER TABLE public.bill_payments
-                    ADD COLUMN IF NOT EXISTS bill_applied_amount NUMERIC(12, 2),
-                    ADD COLUMN IF NOT EXISTS deposit_transferred_amount NUMERIC(12, 2);
-                """)
-
-
-                # ==========================================================
+# ==========================================================
                 # PATIENT ADVANCE RECEIPT SEQUENCE
                 # ==========================================================
                 cursor.execute("""

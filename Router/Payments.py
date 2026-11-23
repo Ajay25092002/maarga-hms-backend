@@ -262,22 +262,12 @@ def list_payments(
                     p.mobile AS patient_mobile,
 
                     COALESCE((
-                        SELECT SUM(COALESCE(bp2.bill_applied_amount, bp2.amount))
+                        SELECT SUM(CASE WHEN COALESCE(bp2.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp2.amount ELSE 0 END)
                         FROM public.bill_payments bp2
                         WHERE bp2.bill_id = b.id
                     ), 0) + COALESCE((
                         SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                        WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                    ), 0) - COALESCE((
-                        SELECT SUM(r.amount)
-                        FROM public.patient_advance_transactions r
-                        JOIN public.patient_advance_transactions original
-                          ON original.id = r.related_transaction_id
-                        WHERE original.bill_id = b.id
-                          AND original.transaction_type = 'IP_DEPOSIT_USED'
-                          AND r.transaction_type = 'REVERSAL'
-                          AND r.source_account = 'BILL'
-                          AND r.destination_account = 'IP_DEPOSIT'
+                        WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                     ), 0) AS bill_amount_paid,
 
                     COALESCE((
@@ -288,23 +278,12 @@ def list_payments(
 
                     GREATEST(
                         COALESCE((
-                            SELECT SUM(COALESCE(bp3.bill_applied_amount, bp3.amount))
+                            SELECT SUM(CASE WHEN COALESCE(bp3.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp3.amount ELSE 0 END)
                             FROM public.bill_payments bp3 WHERE bp3.bill_id = b.id
                         ), 0)
                         + COALESCE((
                             SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                        ), 0)
-                        - COALESCE((
-                            SELECT SUM(r.amount)
-                            FROM public.patient_advance_transactions r
-                            JOIN public.patient_advance_transactions original
-                              ON original.id = r.related_transaction_id
-                            WHERE original.bill_id = b.id
-                              AND original.transaction_type = 'IP_DEPOSIT_USED'
-                              AND r.transaction_type = 'REVERSAL'
-                              AND r.source_account = 'BILL'
-                              AND r.destination_account = 'IP_DEPOSIT'
+                            WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                         ), 0)
                         - COALESCE((
                             SELECT SUM(pr3.refund_amount)
@@ -315,24 +294,13 @@ def list_payments(
 
                     GREATEST(
                         b.total_amount - COALESCE((
-                            SELECT SUM(COALESCE(bp6.bill_applied_amount, bp6.amount))
+                            SELECT SUM(CASE WHEN COALESCE(bp6.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp6.amount ELSE 0 END)
                             FROM public.bill_payments bp6
                             WHERE bp6.bill_id = b.id
                         ), 0)
                         - COALESCE((
                             SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                        ), 0)
-                        + COALESCE((
-                            SELECT SUM(r.amount)
-                            FROM public.patient_advance_transactions r
-                            JOIN public.patient_advance_transactions original
-                              ON original.id = r.related_transaction_id
-                            WHERE original.bill_id = b.id
-                              AND original.transaction_type = 'IP_DEPOSIT_USED'
-                              AND r.transaction_type = 'REVERSAL'
-                              AND r.source_account = 'BILL'
-                              AND r.destination_account = 'IP_DEPOSIT'
+                            WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                         ), 0),
                         0
                     ) AS bill_outstanding_amount
@@ -469,22 +437,12 @@ def get_payment(
                     p.mobile AS patient_mobile,
 
                     COALESCE((
-                        SELECT SUM(COALESCE(bp2.bill_applied_amount, bp2.amount))
+                        SELECT SUM(CASE WHEN COALESCE(bp2.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp2.amount ELSE 0 END)
                         FROM public.bill_payments bp2
                         WHERE bp2.bill_id = b.id
                     ), 0) + COALESCE((
                         SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                        WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                    ), 0) - COALESCE((
-                        SELECT SUM(r.amount)
-                        FROM public.patient_advance_transactions r
-                        JOIN public.patient_advance_transactions original
-                          ON original.id = r.related_transaction_id
-                        WHERE original.bill_id = b.id
-                          AND original.transaction_type = 'IP_DEPOSIT_USED'
-                          AND r.transaction_type = 'REVERSAL'
-                          AND r.source_account = 'BILL'
-                          AND r.destination_account = 'IP_DEPOSIT'
+                        WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                     ), 0) AS bill_amount_paid,
 
                     COALESCE((
@@ -495,23 +453,12 @@ def get_payment(
 
                     GREATEST(
                         COALESCE((
-                            SELECT SUM(COALESCE(bp3.bill_applied_amount, bp3.amount))
+                            SELECT SUM(CASE WHEN COALESCE(bp3.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp3.amount ELSE 0 END)
                             FROM public.bill_payments bp3 WHERE bp3.bill_id = b.id
                         ), 0)
                         + COALESCE((
                             SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                        ), 0)
-                        - COALESCE((
-                            SELECT SUM(r.amount)
-                            FROM public.patient_advance_transactions r
-                            JOIN public.patient_advance_transactions original
-                              ON original.id = r.related_transaction_id
-                            WHERE original.bill_id = b.id
-                              AND original.transaction_type = 'IP_DEPOSIT_USED'
-                              AND r.transaction_type = 'REVERSAL'
-                              AND r.source_account = 'BILL'
-                              AND r.destination_account = 'IP_DEPOSIT'
+                            WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                         ), 0)
                         - COALESCE((
                             SELECT SUM(pr3.refund_amount)
@@ -522,24 +469,13 @@ def get_payment(
 
                     GREATEST(
                         b.total_amount - COALESCE((
-                            SELECT SUM(COALESCE(bp6.bill_applied_amount, bp6.amount))
+                            SELECT SUM(CASE WHEN COALESCE(bp6.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp6.amount ELSE 0 END)
                             FROM public.bill_payments bp6
                             WHERE bp6.bill_id = b.id
                         ), 0)
                         - COALESCE((
                             SELECT SUM(t.amount) FROM public.patient_advance_transactions t
-                            WHERE t.bill_id = b.id AND t.transaction_type = 'IP_DEPOSIT_USED'
-                        ), 0)
-                        + COALESCE((
-                            SELECT SUM(r.amount)
-                            FROM public.patient_advance_transactions r
-                            JOIN public.patient_advance_transactions original
-                              ON original.id = r.related_transaction_id
-                            WHERE original.bill_id = b.id
-                              AND original.transaction_type = 'IP_DEPOSIT_USED'
-                              AND r.transaction_type = 'REVERSAL'
-                              AND r.source_account = 'BILL'
-                              AND r.destination_account = 'IP_DEPOSIT'
+                            WHERE t.bill_id = b.id AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                         ), 0),
                         0
                     ) AS bill_outstanding_amount

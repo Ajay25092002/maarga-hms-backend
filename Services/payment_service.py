@@ -91,24 +91,13 @@ def record_payment_service(
                                 SELECT SUM(t.amount)
                                 FROM public.patient_advance_transactions t
                                 WHERE t.bill_id = requested_bill.bill_id
-                                  AND t.transaction_type = 'IP_DEPOSIT_USED'
-                            ), 0)
-                            - COALESCE((
-                                SELECT SUM(r.amount)
-                                FROM public.patient_advance_transactions r
-                                JOIN public.patient_advance_transactions original
-                                  ON original.id = r.related_transaction_id
-                                WHERE original.bill_id = requested_bill.bill_id
-                                  AND original.transaction_type = 'IP_DEPOSIT_USED'
-                                  AND r.transaction_type = 'REVERSAL'
-                                  AND r.source_account = 'BILL'
-                                  AND r.destination_account = 'IP_DEPOSIT'
+                                  AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                             ), 0) AS gross_paid,
                         COALESCE(refunds.total_refunded, 0)
                             AS total_refunded
                     FROM (SELECT %s::BIGINT AS bill_id) requested_bill
                     LEFT JOIN (
-                        SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
+                        SELECT bill_id, SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END) AS amount_paid
                         FROM public.bill_payments
                         WHERE bill_id = %s
                         GROUP BY bill_id

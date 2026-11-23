@@ -158,17 +158,12 @@ def get_dashboard(request: Request):
             payment_totals_sql = """
                 SELECT bill_id, SUM(amount_paid) AS amount_paid
                 FROM (
-                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS amount_paid
+                    SELECT bill_id, SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN amount ELSE 0 END) AS amount_paid
                     FROM public.bill_payments GROUP BY bill_id
                     UNION ALL
-                    SELECT bill_id, SUM(CASE
-                        WHEN transaction_type = 'IP_DEPOSIT_USED' THEN amount
-                        WHEN transaction_type = 'REVERSAL'
-                             AND source_account = 'BILL'
-                             AND destination_account = 'IP_DEPOSIT' THEN -amount
-                        ELSE 0 END) AS amount_paid
+                    SELECT bill_id, SUM(CASE WHEN transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER') THEN amount ELSE 0 END) AS amount_paid
                     FROM public.patient_advance_transactions
-                    WHERE transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
+                    WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
                     GROUP BY bill_id
                 ) sources GROUP BY bill_id
             """
@@ -189,12 +184,12 @@ def get_dashboard(request: Request):
                 f"GREATEST(COALESCE(b.total_amount, 0) - {gross_paid_sql}, 0)"
             )
             deposit_balance_sql = (
-                f"GREATEST({net_paid_sql} - COALESCE(b.total_amount, 0), 0) "
-                "+ GREATEST(COALESCE((SELECT "
+                f"GREATEST({net_paid_sql} - COALESCE(b.total_amount, 0) "
+                "+ COALESCE((SELECT "
                 "COALESCE(SUM(t.amount) FILTER (WHERE t.destination_account = 'IP_DEPOSIT'), 0) "
                 "- COALESCE(SUM(t.amount) FILTER (WHERE t.source_account = 'IP_DEPOSIT'), 0) "
                 "FROM public.patient_advance_transactions t "
-                "WHERE t.bill_id = b.id), 0), 0)"
+                "WHERE t.bill_id = b.id AND t.transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')), 0), 0)"
             )
 
             # 4. Outstanding balance across all bills.

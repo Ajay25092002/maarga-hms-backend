@@ -176,32 +176,79 @@ def list_advances(page=1, page_size=10, search=None, payment_method=None,
         WITH movements AS (
             SELECT
                 advance_id,
-                COALESCE(SUM(amount) FILTER (
-                    WHERE source_account = 'GENERAL_ADVANCE'
-                ), 0) AS general_out,
-                COALESCE(SUM(amount) FILTER (
-                    WHERE destination_account = 'GENERAL_ADVANCE'
-                ), 0) AS general_in,
+                COALESCE(SUM(amount) FILTER (WHERE source_account = 'GENERAL_ADVANCE'), 0) AS general_out,
+                COALESCE(SUM(amount) FILTER (WHERE destination_account = 'GENERAL_ADVANCE'), 0) AS general_in,
                 COALESCE(SUM(amount) FILTER (
                     WHERE source_account = 'GENERAL_ADVANCE'
                       AND destination_account IN ('BILL', 'IP_DEPOSIT')
                 ), 0) AS utilized,
-                COALESCE(SUM(amount) FILTER (
-                    WHERE transaction_type = 'ADVANCE_REFUND'
-                ), 0) AS refunded,
-                COALESCE(SUM(amount) FILTER (
-                    WHERE transaction_type = 'IP_DEPOSIT_TRANSFER'
-                ), 0) AS ip_deposit_transferred,
-                COALESCE(SUM(amount) FILTER (
-                    WHERE destination_account = 'IP_DEPOSIT'
-                ), 0)
-                - COALESCE(SUM(amount) FILTER (
-                    WHERE source_account = 'IP_DEPOSIT'
-                ), 0) AS ip_deposit_balance
+                COALESCE(SUM(amount) FILTER (WHERE transaction_type = 'ADVANCE_REFUND'), 0) AS refunded,
+                COALESCE(SUM(amount) FILTER (WHERE transaction_type = 'IP_DEPOSIT_TRANSFER'), 0) AS ip_deposit_transferred
             FROM public.patient_advance_transactions
             GROUP BY advance_id
+        ), transfer_by_bill AS (
+            SELECT advance_id, bill_id, SUM(amount) AS transfer_amount,
+                   MIN(created_at) AS first_transfer_at
+            FROM public.patient_advance_transactions
+            WHERE transaction_type = 'IP_DEPOSIT_TRANSFER'
+            GROUP BY advance_id, bill_id
+        ), bill_deposit_need AS (
+            SELECT b.id AS bill_id,
+                   GREATEST(
+                       COALESCE(b.total_amount, 0)
+                       - COALESCE(cash.amount, 0)
+                       - COALESCE(direct_advance.amount, 0),
+                       0
+                   ) AS required_from_advance_deposit
+            FROM public.bills b
+            LEFT JOIN (
+                SELECT bill_id, SUM(amount) AS amount
+                FROM public.bill_payments
+                WHERE COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')
+                GROUP BY bill_id
+            ) cash ON cash.bill_id = b.id
+            LEFT JOIN (
+                SELECT bill_id, SUM(amount) AS amount
+                FROM public.patient_advance_transactions
+                WHERE transaction_type = 'OP_BILL_PAYMENT'
+                GROUP BY bill_id
+            ) direct_advance ON direct_advance.bill_id = b.id
+            WHERE b.bill_type = 'IP'
+        ), ordered_transfers AS (
+            SELECT t.*,
+                   COALESCE(n.required_from_advance_deposit, 0) AS required_amount,
+                   SUM(t.transfer_amount) OVER (
+                       PARTITION BY t.bill_id
+                       ORDER BY t.first_transfer_at, t.advance_id
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                   ) AS cumulative_amount
+            FROM transfer_by_bill t
+            LEFT JOIN bill_deposit_need n ON n.bill_id = t.bill_id
+        ), remaining_deposit AS (
+            SELECT o.advance_id,
+                   SUM(GREATEST(
+                       o.transfer_amount
+                       - (LEAST(o.cumulative_amount, o.required_amount)
+                          - LEAST(o.cumulative_amount - o.transfer_amount, o.required_amount))
+                       - COALESCE(r.refunded_amount, 0),
+                       0
+                   )) AS ip_deposit_balance
+            FROM ordered_transfers o
+            LEFT JOIN (
+                SELECT advance_id, bill_id,
+                       SUM(CASE
+                           WHEN source_account = 'IP_DEPOSIT' THEN amount
+                           WHEN destination_account = 'IP_DEPOSIT' THEN -amount
+                           ELSE 0
+                       END) AS refunded_amount
+                FROM public.patient_advance_transactions
+                WHERE transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')
+                GROUP BY advance_id, bill_id
+            ) r ON r.advance_id = o.advance_id AND r.bill_id = o.bill_id
+            GROUP BY o.advance_id
         )
     """
+
     try:
         conditions, params = [], []
         if search and search.strip():
@@ -295,12 +342,13 @@ def list_advances(page=1, page_size=10, search=None, payment_method=None,
                     COALESCE(m.general_in, 0) AS general_in,
                     COALESCE(m.utilized, 0) AS utilized_amount,
                     COALESCE(m.refunded, 0) AS refunded_amount,
-                    COALESCE(m.ip_deposit_balance, 0) AS ip_deposit_balance,
+                    COALESCE(rd.ip_deposit_balance, 0) AS ip_deposit_balance,
                     {balance_expr} AS available_balance
                 FROM public.patient_advances pa
                 JOIN public.patients p ON p.id = pa.patient_id
                 LEFT JOIN public.users u ON u.id = pa.collected_by
                 LEFT JOIN movements m ON m.advance_id = pa.id
+                LEFT JOIN remaining_deposit rd ON rd.advance_id = pa.id
                 {where}
                 ORDER BY pa.collected_at DESC, pa.id DESC
                 LIMIT %s OFFSET %s
@@ -417,66 +465,52 @@ def get_patient_balance(patient_id):
             totals = cursor.fetchone() or {}
 
             cursor.execute("""
-                SELECT
-                    b.id AS ip_bill_id, b.bill_number, b.ip_number, b.discharge_date,
-                    COALESCE(SUM(t.amount) FILTER (
-                        WHERE t.destination_account = 'IP_DEPOSIT'
-                    ), 0)
-                    - COALESCE(SUM(t.amount) FILTER (
-                        WHERE t.source_account = 'IP_DEPOSIT'
-                    ), 0) AS deposit_balance
+                WITH payment_sources AS (
+                    SELECT bill_id, SUM(amount_paid) AS gross_paid
+                    FROM (
+                        SELECT bill_id,
+                               SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')
+                                        THEN amount ELSE 0 END) AS amount_paid
+                        FROM public.bill_payments
+                        GROUP BY bill_id
+                        UNION ALL
+                        SELECT bill_id, SUM(amount) AS amount_paid
+                        FROM public.patient_advance_transactions
+                        WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
+                        GROUP BY bill_id
+                    ) sources
+                    GROUP BY bill_id
+                ), payment_refunds AS (
+                    SELECT bill_id, SUM(refund_amount) AS amount
+                    FROM public.payment_refunds GROUP BY bill_id
+                ), deposit_adjustments AS (
+                    SELECT bill_id,
+                           COALESCE(SUM(amount) FILTER (WHERE destination_account = 'IP_DEPOSIT'), 0)
+                           - COALESCE(SUM(amount) FILTER (WHERE source_account = 'IP_DEPOSIT'), 0) AS amount
+                    FROM public.patient_advance_transactions
+                    WHERE transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')
+                    GROUP BY bill_id
+                )
+                SELECT b.id AS ip_bill_id, b.bill_number, b.ip_number, b.discharge_date,
+                       GREATEST(COALESCE(ps.gross_paid, 0)
+                                - COALESCE(pr.amount, 0)
+                                - COALESCE(b.total_amount, 0)
+                                + COALESCE(da.amount, 0), 0) AS deposit_balance
                 FROM public.bills b
-                JOIN public.patient_advance_transactions t ON t.bill_id = b.id
-                JOIN public.patient_advances pa ON pa.id = t.advance_id
+                LEFT JOIN payment_sources ps ON ps.bill_id = b.id
+                LEFT JOIN payment_refunds pr ON pr.bill_id = b.id
+                LEFT JOIN deposit_adjustments da ON da.bill_id = b.id
                 WHERE b.patient_db_id = %s AND b.bill_type = 'IP'
-                GROUP BY b.id, b.bill_number, b.ip_number
-                HAVING (
-                    COALESCE(SUM(t.amount) FILTER (
-                        WHERE t.destination_account = 'IP_DEPOSIT'
-                    ), 0)
-                    - COALESCE(SUM(t.amount) FILTER (
-                        WHERE t.source_account = 'IP_DEPOSIT'
-                    ), 0)
-                ) > 0
+                  AND GREATEST(COALESCE(ps.gross_paid, 0)
+                               - COALESCE(pr.amount, 0)
+                               - COALESCE(b.total_amount, 0)
+                               + COALESCE(da.amount, 0), 0) > 0
                 ORDER BY b.id DESC
             """, (patient_id,))
             deposits = [serialize_row(dict(row)) for row in cursor.fetchall()]
-
-            # Also include retained cash/UPI/card overpayments. These are stored
-            # in bill_payments, not in patient_advance_transactions.
-            cursor.execute("""
-                SELECT
-                    b.id AS ip_bill_id,
-                    b.bill_number,
-                    GREATEST(
-                        COALESCE(pay.gross_paid, 0)
-                        - COALESCE(ref.total_refunded, 0)
-                        - COALESCE(b.total_amount, 0),
-                        0
-                    ) AS deposit_balance
-                FROM public.bills b
-                LEFT JOIN (
-                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS gross_paid
-                    FROM public.bill_payments
-                    GROUP BY bill_id
-                ) pay ON pay.bill_id = b.id
-                LEFT JOIN (
-                    SELECT bill_id, SUM(refund_amount) AS total_refunded
-                    FROM public.payment_refunds
-                    GROUP BY bill_id
-                ) ref ON ref.bill_id = b.id
-                WHERE b.patient_db_id = %s AND b.bill_type = 'IP'
-            """, (patient_id,))
-            payment_overpayments = [
-                serialize_row(dict(row)) for row in cursor.fetchall()
-            ]
-
-            ledger_total = sum(
-                (_money(d["deposit_balance"]) for d in deposits), ZERO
-            )
-            payment_overpayment_total = sum(
-                (_money(d["deposit_balance"]) for d in payment_overpayments), ZERO
-            )
+            ledger_total = sum((_money(d["deposit_balance"]) for d in deposits), ZERO)
+            payment_overpayment_total = ZERO
+            payment_overpayments = []
 
             return {
                 "patient_id": patient_id,
@@ -578,32 +612,23 @@ def record_advance_bill_payment(bill_id, patient_id, amount, created_by, notes=N
                     raise HTTPException(status_code=422, detail="Selected patient does not belong to this bill.")
                 if payment_method == "IP Deposit" and bill["bill_type"] != "IP":
                     raise HTTPException(status_code=422, detail="IP deposit can only be used for an IP bill.")
+                if payment_method == "IP Deposit":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="IP Deposit is automatically adjusted when the IP bill total changes. No separate payment entry is required.",
+                    )
 
                 cursor.execute("""
                     SELECT
-                        COALESCE((SELECT SUM(COALESCE(bp.bill_applied_amount, bp.amount))
+                        COALESCE((SELECT SUM(CASE WHEN COALESCE(bp.payment_method, '') NOT IN ('Advance', 'IP Deposit') THEN bp.amount ELSE 0 END)
                                   FROM public.bill_payments bp WHERE bp.bill_id = %s), 0)
                         + COALESCE((SELECT SUM(t.amount)
                                     FROM public.patient_advance_transactions t
-                                    WHERE t.bill_id = %s AND t.transaction_type = 'IP_DEPOSIT_USED'), 0)
-                        - COALESCE((SELECT SUM(r.amount)
-                                    FROM public.patient_advance_transactions r
-                                    JOIN public.patient_advance_transactions original
-                                      ON original.id = r.related_transaction_id
-                                    WHERE original.bill_id = %s
-                                      AND original.transaction_type = 'IP_DEPOSIT_USED'
-                                      AND r.transaction_type = 'REVERSAL'
-                                      AND r.source_account = 'BILL'
-                                      AND r.destination_account = 'IP_DEPOSIT'), 0)
+                                    WHERE t.bill_id = %s AND t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')), 0)
                         AS gross_paid
-                """, (bill_id, bill_id, bill_id))
+                """, (bill_id, bill_id))
                 gross_paid = _money(cursor.fetchone()["gross_paid"])
                 outstanding = max(_money(bill["total_amount"]) - gross_paid, ZERO)
-                if payment_method == "IP Deposit" and amount > outstanding:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"IP deposit payment cannot exceed the outstanding bill balance of ₹{outstanding:.2f}.",
-                    )
                 if bill["bill_type"] == "OP" and amount > outstanding:
                     raise HTTPException(
                         status_code=422,
@@ -634,19 +659,15 @@ def record_advance_bill_payment(bill_id, patient_id, amount, created_by, notes=N
                 receipt_notes = notes
                 cursor.execute("""
                     INSERT INTO public.bill_payments (
-                        bill_id, amount, bill_applied_amount,
-                        deposit_transferred_amount, payment_method,
+                        bill_id, amount, payment_method,
                         reference_number, notes, created_by
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s)
                     RETURNING id, receipt_number, payment_date, amount,
-                              bill_applied_amount, deposit_transferred_amount,
                               payment_method, reference_number, notes
                 """, (
                     bill_id,
-                    amount if payment_method == "Advance" else bill_payment_amount,
-                    bill_payment_amount,
-                    deposit_created,
+                    amount,
                     payment_method,
                     reference_number,
                     receipt_notes,
@@ -681,171 +702,30 @@ def record_advance_bill_payment(bill_id, patient_id, amount, created_by, notes=N
 
 
 def _allocate_ip_deposit(cursor, patient_id, amount, bill_id, user_id, notes=None, reference_number=None):
-    remaining = _money(amount)
-    cursor.execute("""
-        SELECT pa.id, pa.receipt_number, pa.amount, pa.collected_at
-        FROM public.patient_advances pa
-        WHERE pa.patient_id = %s
-        ORDER BY pa.collected_at ASC, pa.id ASC
-        FOR UPDATE OF pa
-    """, (patient_id,))
-    advances = cursor.fetchall()
-    allocations = []
-    for advance in advances:
-        cursor.execute("""
-            SELECT
-                COALESCE(SUM(amount) FILTER (
-                    WHERE destination_account = 'IP_DEPOSIT'
-                ), 0)
-                - COALESCE(SUM(amount) FILTER (
-                    WHERE source_account = 'IP_DEPOSIT'
-                ), 0) AS balance
-            FROM public.patient_advance_transactions
-            WHERE advance_id = %s AND bill_id = %s
-        """, (advance["id"], bill_id))
-        deposit_balance = _money(cursor.fetchone()["balance"])
-        used = min(max(deposit_balance, ZERO), remaining)
-        if used <= ZERO:
-            continue
-        cursor.execute("""
-            INSERT INTO public.patient_advance_transactions (
-                advance_id, transaction_type, amount,
-                source_account, destination_account, bill_id,
-                reference_number, notes, created_by
-            )
-            VALUES (%s, 'IP_DEPOSIT_USED', %s,
-                    'IP_DEPOSIT', 'BILL', %s, %s, %s, %s)
-            RETURNING id
-        """, (advance["id"], used, bill_id, reference_number, notes, user_id))
-        allocations.append({
-            "advance_id": advance["id"],
-            "receipt_number": advance["receipt_number"],
-            "amount": float(used),
-            "transaction_id": cursor.fetchone()["id"],
-        })
-        remaining -= used
-        if remaining <= ZERO:
-            break
-    if remaining > ZERO:
-        total = _money(amount) - remaining
-        raise HTTPException(
-            status_code=422,
-            detail=f"Insufficient IP deposit. Available deposit is ₹{total:.2f}.",
-        )
-    return allocations
-
+    """Reject manual deposit allocation; deposit is consumed by bill totals."""
+    raise HTTPException(
+        status_code=409,
+        detail="IP Deposit is automatically adjusted against the IP bill total. Update the bill to use the deposit.",
+    )
 
 
 def auto_apply_ip_deposit_to_bill(cursor, bill_id, patient_id, created_by, notes=None):
-    """Apply this admission's IP deposit as an internal ledger adjustment only."""
-    cursor.execute("""
-        SELECT id, patient_db_id, bill_type, total_amount
-        FROM public.bills WHERE id = %s FOR UPDATE
-    """, (bill_id,))
+    """Compatibility no-op: bill totals automatically consume IP Deposit.
+
+    IP_DEPOSIT_TRANSFER is included in bill receipts. As the IP bill total
+    increases, the common outstanding/deposit formula reduces the deposit
+    without inserting an IP_DEPOSIT_USED transaction.
+    """
+    cursor.execute(
+        "SELECT id, patient_db_id, bill_type FROM public.bills WHERE id = %s",
+        (bill_id,),
+    )
     bill = cursor.fetchone()
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found.")
-    if str(bill.get("bill_type") or "").upper() != "IP":
-        return {"amount_used": 0.0, "allocations": []}
     if bill["patient_db_id"] != patient_id:
         raise HTTPException(status_code=422, detail="Patient does not belong to this IP bill.")
-
-    cursor.execute("""
-        SELECT
-            COALESCE((SELECT SUM(COALESCE(bp.bill_applied_amount, bp.amount))
-                      FROM public.bill_payments bp WHERE bp.bill_id = %s), 0)
-            + COALESCE((SELECT SUM(t.amount)
-                        FROM public.patient_advance_transactions t
-                        WHERE t.bill_id = %s AND t.transaction_type = 'IP_DEPOSIT_USED'), 0)
-            - COALESCE((SELECT SUM(r.amount)
-                        FROM public.patient_advance_transactions r
-                        JOIN public.patient_advance_transactions original
-                          ON original.id = r.related_transaction_id
-                        WHERE original.bill_id = %s
-                          AND original.transaction_type = 'IP_DEPOSIT_USED'
-                          AND r.transaction_type = 'REVERSAL'
-                          AND r.source_account = 'BILL'
-                          AND r.destination_account = 'IP_DEPOSIT'), 0)
-            AS settled_amount
-    """, (bill_id, bill_id, bill_id))
-    settled = _money(cursor.fetchone()["settled_amount"])
-    total = _money(bill["total_amount"])
-
-    # Restore deposit previously used if the bill total was reduced.
-    excess = max(settled - total, ZERO)
-    if excess > ZERO:
-        cursor.execute("""
-            SELECT t.id, t.advance_id, t.amount,
-                   COALESCE((SELECT SUM(r.amount)
-                             FROM public.patient_advance_transactions r
-                             WHERE r.related_transaction_id = t.id
-                               AND r.transaction_type = 'REVERSAL'), 0) AS reversed_amount
-            FROM public.patient_advance_transactions t
-            WHERE t.bill_id = %s AND t.transaction_type = 'IP_DEPOSIT_USED'
-            ORDER BY t.created_at DESC, t.id DESC
-            FOR UPDATE
-        """, (bill_id,))
-        for used_row in cursor.fetchall():
-            reversible = max(_money(used_row["amount"]) - _money(used_row["reversed_amount"]), ZERO)
-            # Reverse the complete remaining source movement. The normal
-            # allocation pass below will immediately re-apply only what the
-            # revised bill still needs, leaving the exact excess in deposit.
-            restore = reversible
-            if restore <= ZERO:
-                continue
-            cursor.execute("""
-                INSERT INTO public.patient_advance_transactions (
-                    advance_id, transaction_type, amount,
-                    source_account, destination_account, bill_id,
-                    related_transaction_id, notes, created_by
-                ) VALUES (%s, 'REVERSAL', %s, 'BILL', 'IP_DEPOSIT',
-                          %s, %s, NULL, %s)
-            """, (used_row["advance_id"], restore, bill_id, used_row["id"], created_by))
-            excess -= restore
-            if excess <= ZERO:
-                break
-
-    cursor.execute("""
-        SELECT
-            COALESCE((SELECT SUM(COALESCE(bp.bill_applied_amount, bp.amount))
-                      FROM public.bill_payments bp WHERE bp.bill_id = %s), 0)
-            + COALESCE((SELECT SUM(t.amount)
-                        FROM public.patient_advance_transactions t
-                        WHERE t.bill_id = %s AND t.transaction_type = 'IP_DEPOSIT_USED'), 0)
-            - COALESCE((SELECT SUM(r.amount)
-                        FROM public.patient_advance_transactions r
-                        JOIN public.patient_advance_transactions original
-                          ON original.id = r.related_transaction_id
-                        WHERE original.bill_id = %s
-                          AND original.transaction_type = 'IP_DEPOSIT_USED'
-                          AND r.transaction_type = 'REVERSAL'
-                          AND r.source_account = 'BILL'
-                          AND r.destination_account = 'IP_DEPOSIT'), 0)
-            AS settled_amount
-    """, (bill_id, bill_id, bill_id))
-    settled = _money(cursor.fetchone()["settled_amount"])
-    outstanding = max(total - settled, ZERO)
-    if outstanding <= ZERO:
-        return {"amount_used": 0.0, "allocations": []}
-
-    cursor.execute("""
-        SELECT
-            COALESCE(SUM(t.amount) FILTER (WHERE t.destination_account = 'IP_DEPOSIT'), 0)
-            - COALESCE(SUM(t.amount) FILTER (WHERE t.source_account = 'IP_DEPOSIT'), 0) AS available
-        FROM public.patient_advance_transactions t
-        JOIN public.patient_advances pa ON pa.id = t.advance_id
-        WHERE pa.patient_id = %s AND t.bill_id = %s
-    """, (patient_id, bill_id))
-    available = max(_money(cursor.fetchone()["available"]), ZERO)
-    amount_to_use = min(outstanding, available)
-    if amount_to_use <= ZERO:
-        return {"amount_used": 0.0, "allocations": []}
-
-    allocations = _allocate_ip_deposit(
-        cursor, patient_id, amount_to_use, bill_id, created_by,
-        notes=None, reference_number=None,
-    )
-    return {"amount_used": float(amount_to_use), "allocations": allocations}
+    return {"amount_used": 0.0, "allocations": [], "auto_adjusted": True}
 
 
 def refund_advance(advance_id, data, created_by):
@@ -943,17 +823,73 @@ def refund_patient_advance_balance(patient_id, source, amount, refund_method,
                 cursor.execute("SELECT id FROM public.patient_advances WHERE patient_id = %s FOR UPDATE", (patient_id,))
                 cursor.fetchall()
                 cursor.execute("""
-                    SELECT pa.id, pa.receipt_number,
-                        COALESCE(SUM(t.amount) FILTER (WHERE t.destination_account = 'IP_DEPOSIT'), 0)
-                        - COALESCE(SUM(t.amount) FILTER (WHERE t.source_account = 'IP_DEPOSIT'), 0) AS available
-                    FROM public.patient_advances pa
-                    JOIN public.patient_advance_transactions t ON t.advance_id = pa.id
-                    WHERE pa.patient_id = %s AND t.bill_id = %s
-                    GROUP BY pa.id, pa.receipt_number
-                    HAVING COALESCE(SUM(t.amount) FILTER (WHERE t.destination_account = 'IP_DEPOSIT'), 0)
-                        - COALESCE(SUM(t.amount) FILTER (WHERE t.source_account = 'IP_DEPOSIT'), 0) > 0
-                    ORDER BY pa.id
-                """, (patient_id, ip_bill_id))
+                    WITH transfers AS (
+                        SELECT pa.id AS advance_id, pa.receipt_number,
+                               SUM(t.amount) AS transferred,
+                               MIN(t.created_at) AS first_transfer_at
+                        FROM public.patient_advances pa
+                        JOIN public.patient_advance_transactions t ON t.advance_id = pa.id
+                        WHERE pa.patient_id = %s
+                          AND t.bill_id = %s
+                          AND t.transaction_type = 'IP_DEPOSIT_TRANSFER'
+                        GROUP BY pa.id, pa.receipt_number
+                    ), bill_need AS (
+                        SELECT GREATEST(
+                            COALESCE(b.total_amount, 0)
+                            - COALESCE((
+                                SELECT SUM(bp.amount)
+                                FROM public.bill_payments bp
+                                WHERE bp.bill_id = b.id
+                                  AND COALESCE(bp.payment_method, '') NOT IN ('Advance', 'IP Deposit')
+                            ), 0)
+                            - COALESCE((
+                                SELECT SUM(t.amount)
+                                FROM public.patient_advance_transactions t
+                                WHERE t.bill_id = b.id
+                                  AND t.transaction_type = 'OP_BILL_PAYMENT'
+                            ), 0),
+                            0
+                        ) AS required_from_deposit
+                        FROM public.bills b WHERE b.id = %s
+                    ), ordered AS (
+                        SELECT tr.*,
+                               n.required_from_deposit,
+                               SUM(tr.transferred) OVER (
+                                   ORDER BY tr.first_transfer_at, tr.advance_id
+                                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                               ) AS cumulative_amount
+                        FROM transfers tr CROSS JOIN bill_need n
+                    ), deposit_refunds AS (
+                        SELECT advance_id,
+                               SUM(CASE
+                                   WHEN source_account = 'IP_DEPOSIT' THEN amount
+                                   WHEN destination_account = 'IP_DEPOSIT' THEN -amount
+                                   ELSE 0
+                               END) AS refunded
+                        FROM public.patient_advance_transactions
+                        WHERE bill_id = %s
+                          AND transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')
+                        GROUP BY advance_id
+                    )
+                    SELECT o.advance_id AS id, o.receipt_number,
+                           GREATEST(
+                               o.transferred
+                               - (LEAST(o.cumulative_amount, o.required_from_deposit)
+                                  - LEAST(o.cumulative_amount - o.transferred, o.required_from_deposit))
+                               - COALESCE(r.refunded, 0),
+                               0
+                           ) AS available
+                    FROM ordered o
+                    LEFT JOIN deposit_refunds r ON r.advance_id = o.advance_id
+                    WHERE GREATEST(
+                        o.transferred
+                        - (LEAST(o.cumulative_amount, o.required_from_deposit)
+                           - LEAST(o.cumulative_amount - o.transferred, o.required_from_deposit))
+                        - COALESCE(r.refunded, 0),
+                        0
+                    ) > 0
+                    ORDER BY o.first_transfer_at, o.advance_id
+                """, (patient_id, ip_bill_id, ip_bill_id, ip_bill_id))
                 deposit_rows = cursor.fetchall()
                 if deposit_rows:
                     cursor.execute("SELECT id FROM public.patient_advances WHERE id = ANY(%s) FOR UPDATE",
@@ -1016,47 +952,45 @@ def get_advance_report(report_type="collections", date_from=None, date_to=None, 
                         LEFT JOIN public.patient_advance_transactions t ON t.advance_id = pa.id
                         GROUP BY pa.id, pa.patient_id, pa.amount
                     )
-                    , ledger_deposits AS (
-                        SELECT pa.patient_id,
-                               COALESCE(SUM(t.amount) FILTER (
-                                   WHERE t.destination_account = 'IP_DEPOSIT'
-                               ), 0)
-                               - COALESCE(SUM(t.amount) FILTER (
-                                   WHERE t.source_account = 'IP_DEPOSIT'
-                               ), 0) AS ledger_balance
-                        FROM public.patient_advances pa
-                        JOIN public.patient_advance_transactions t ON t.advance_id = pa.id
-                        GROUP BY pa.patient_id
-                    ),
-                    payment_overpayments AS (
+                    , ip_deposits AS (
                         SELECT b.patient_db_id AS patient_id,
                                SUM(GREATEST(
                                    COALESCE(pay.gross_paid, 0)
                                    - COALESCE(ref.total_refunded, 0)
-                                   - COALESCE(b.total_amount, 0),
+                                   - COALESCE(b.total_amount, 0)
+                                   + COALESCE(adj.deposit_adjustment, 0),
                                    0
-                               )) AS payment_balance
+                               )) AS ip_deposit_balance
                         FROM public.bills b
                         LEFT JOIN (
-                            SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS gross_paid
-                            FROM public.bill_payments
-                            GROUP BY bill_id
+                            SELECT bill_id, SUM(amount_paid) AS gross_paid
+                            FROM (
+                                SELECT bill_id,
+                                       SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')
+                                                THEN amount ELSE 0 END) AS amount_paid
+                                FROM public.bill_payments GROUP BY bill_id
+                                UNION ALL
+                                SELECT bill_id, SUM(amount) AS amount_paid
+                                FROM public.patient_advance_transactions
+                                WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
+                                GROUP BY bill_id
+                            ) payment_sources GROUP BY bill_id
                         ) pay ON pay.bill_id = b.id
                         LEFT JOIN (
                             SELECT bill_id, SUM(refund_amount) AS total_refunded
-                            FROM public.payment_refunds
-                            GROUP BY bill_id
+                            FROM public.payment_refunds GROUP BY bill_id
                         ) ref ON ref.bill_id = b.id
+                        LEFT JOIN (
+                            SELECT bill_id,
+                                   COALESCE(SUM(amount) FILTER (WHERE destination_account = 'IP_DEPOSIT'), 0)
+                                   - COALESCE(SUM(amount) FILTER (WHERE source_account = 'IP_DEPOSIT'), 0)
+                                   AS deposit_adjustment
+                            FROM public.patient_advance_transactions
+                            WHERE transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')
+                            GROUP BY bill_id
+                        ) adj ON adj.bill_id = b.id
                         WHERE b.bill_type = 'IP'
                         GROUP BY b.patient_db_id
-                    ),
-                    ip_deposits AS (
-                        SELECT p.id AS patient_id,
-                               COALESCE(ld.ledger_balance, 0)
-                               + COALESCE(po.payment_balance, 0) AS ip_deposit_balance
-                        FROM public.patients p
-                        LEFT JOIN ledger_deposits ld ON ld.patient_id = p.id
-                        LEFT JOIN payment_overpayments po ON po.patient_id = p.id
                     )
                     SELECT COUNT(*) OVER() AS _total_count,
                            p.id AS patient_db_id, p.patient_id, p.name AS patient_name,
@@ -1108,7 +1042,7 @@ def get_advance_report(report_type="collections", date_from=None, date_to=None, 
                 rows = [dict(row) for row in cursor.fetchall()]
                 total = int(rows[0].pop("_total_count")) if rows else 0
             elif report_type == "utilization":
-                conditions = ["t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER', 'IP_DEPOSIT_USED', 'IP_DEPOSIT_RETURN')"]
+                conditions = ["t.transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')"]
                 params = []
                 if date_from:
                     conditions.append("t.created_at >= %s::date")
@@ -1244,60 +1178,39 @@ def list_patient_ip_bills(patient_id):
     try:
         with connection.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute("""
-                SELECT
-                    b.id,
-                    b.bill_number,
-                    b.ip_number,
-                    b.total_amount,
-                    b.admission_date,
-                    b.discharge_date,
-                    GREATEST(
-                        COALESCE(pay.gross_paid, 0)
-                        - COALESCE(ref.total_refunded, 0)
-                        - COALESCE(b.total_amount, 0),
-                        0
-                    ) + GREATEST(COALESCE(ipd.balance, 0), 0)
-                      AS deposit_balance,
-                    GREATEST(
-                        COALESCE(b.total_amount, 0)
-                        - COALESCE(pay.gross_paid, 0)
-                        - COALESCE((
-                            SELECT SUM(CASE
-                                WHEN t.transaction_type = 'IP_DEPOSIT_USED' THEN t.amount
-                                WHEN t.transaction_type = 'REVERSAL'
-                                     AND t.source_account = 'BILL'
-                                     AND t.destination_account = 'IP_DEPOSIT' THEN -t.amount
-                                ELSE 0 END)
-                            FROM public.patient_advance_transactions t
-                            WHERE t.bill_id = b.id
-                              AND t.transaction_type IN ('IP_DEPOSIT_USED', 'REVERSAL')
-                        ), 0),
-                        0
-                    ) AS outstanding_amount
-                FROM public.bills b
-                LEFT JOIN (
-                    SELECT bill_id, SUM(COALESCE(bill_applied_amount, amount)) AS gross_paid
-                    FROM public.bill_payments
-                    GROUP BY bill_id
-                ) pay ON pay.bill_id = b.id
-                LEFT JOIN (
-                    SELECT bill_id, SUM(refund_amount) AS total_refunded
-                    FROM public.payment_refunds
-                    GROUP BY bill_id
-                ) ref ON ref.bill_id = b.id
-                LEFT JOIN (
-                    SELECT
-                        bill_id,
-                        COALESCE(SUM(amount) FILTER (
-                            WHERE destination_account = 'IP_DEPOSIT'
-                        ), 0)
-                        - COALESCE(SUM(amount) FILTER (
-                            WHERE source_account = 'IP_DEPOSIT'
-                        ), 0) AS balance
+                WITH payment_sources AS (
+                    SELECT bill_id, SUM(amount_paid) AS gross_paid
+                    FROM (
+                        SELECT bill_id,
+                               SUM(CASE WHEN COALESCE(payment_method, '') NOT IN ('Advance', 'IP Deposit')
+                                        THEN amount ELSE 0 END) AS amount_paid
+                        FROM public.bill_payments GROUP BY bill_id
+                        UNION ALL
+                        SELECT bill_id, SUM(amount) AS amount_paid
+                        FROM public.patient_advance_transactions
+                        WHERE transaction_type IN ('OP_BILL_PAYMENT', 'IP_DEPOSIT_TRANSFER')
+                        GROUP BY bill_id
+                    ) sources GROUP BY bill_id
+                ), payment_refunds AS (
+                    SELECT bill_id, SUM(refund_amount) AS amount
+                    FROM public.payment_refunds GROUP BY bill_id
+                ), deposit_adjustments AS (
+                    SELECT bill_id,
+                           COALESCE(SUM(amount) FILTER (WHERE destination_account = 'IP_DEPOSIT'), 0)
+                           - COALESCE(SUM(amount) FILTER (WHERE source_account = 'IP_DEPOSIT'), 0) AS amount
                     FROM public.patient_advance_transactions
-                    WHERE bill_id IS NOT NULL
+                    WHERE transaction_type IN ('IP_DEPOSIT_REFUND', 'IP_DEPOSIT_RETURN')
                     GROUP BY bill_id
-                ) ipd ON ipd.bill_id = b.id
+                )
+                SELECT b.id, b.bill_number, b.ip_number, b.total_amount,
+                       b.admission_date, b.discharge_date,
+                       GREATEST(COALESCE(ps.gross_paid, 0) - COALESCE(pr.amount, 0)
+                                - COALESCE(b.total_amount, 0) + COALESCE(da.amount, 0), 0) AS deposit_balance,
+                       GREATEST(COALESCE(b.total_amount, 0) - COALESCE(ps.gross_paid, 0), 0) AS outstanding_amount
+                FROM public.bills b
+                LEFT JOIN payment_sources ps ON ps.bill_id = b.id
+                LEFT JOIN payment_refunds pr ON pr.bill_id = b.id
+                LEFT JOIN deposit_adjustments da ON da.bill_id = b.id
                 WHERE b.patient_db_id = %s AND b.bill_type = 'IP'
                 ORDER BY b.created_at DESC, b.id DESC
             """, (patient_id,))
