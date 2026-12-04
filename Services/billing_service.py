@@ -42,12 +42,16 @@ def money(value):
     )
 
 
-def calculate_room_rent_gst(daily_rate, quantity):
-    """Calculate 5% GST when an individual day's room rent exceeds ₹5,000.
+def calculate_room_rent_gst(daily_rate, quantity, room_type_name=None):
+    """Calculate room-rent GST, exempting PICU rooms.
 
     The room-rent rate is treated as the per-day rate and quantity as
-    the number of billed days at that same rate.
+    the number of billed days at that same rate. PICU is exempt regardless
+    of the daily rate.
     """
+    if str(room_type_name or "").strip().upper() == "PICU":
+        return Decimal("0.00")
+
     rate = Decimal(str(daily_rate or 0))
     days = Decimal(str(quantity or 0))
 
@@ -547,7 +551,9 @@ def create_bill_service(payload: CreateBillRequest, created_by: int):
                         )
 
                     gst_amount = (
-                        calculate_room_rent_gst(rate, quantity)
+                        calculate_room_rent_gst(
+                            rate, quantity, item_room["room_type_name"]
+                        )
                         if gst_eligible
                         else Decimal("0.00")
                     )
@@ -1057,13 +1063,19 @@ def update_bill_service(bill_id: int, payload, updated_by: int):
                     requested_gst = money(item.gst_amount)
                     if not gst_eligible and requested_gst > 0:
                         raise HTTPException(status_code=422, detail="GST is allowed only for IP Room Rent under Accommodation Charges.")
-                    if gst_eligible and existing_item_id is not None:
-                        # Historical row: preserve its previously saved GST,
-                        # even if its date/rate/quantity is edited.
+                    if (
+                        gst_eligible
+                        and existing_item_id is not None
+                        and not item.recalculate_gst
+                    ):
+                        # Untouched historical row: preserve its previously saved GST.
                         gst = existing_item_gst
                     elif gst_eligible:
-                        # New row: apply the current automatic room-rent rule.
-                        gst = calculate_room_rent_gst(rate, quantity)
+                        # New or explicitly reselected row: apply the current
+                        # automatic room-rent rule using the resolved room type.
+                        gst = calculate_room_rent_gst(
+                            rate, quantity, item_room["room_type_name"]
+                        )
                     else:
                         gst = Decimal("0.00")
                     if discount > amount:
