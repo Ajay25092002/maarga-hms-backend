@@ -230,99 +230,80 @@ def _styles():
     }
 
 
+
 def _header_footer(canvas, doc, bill_type: str):
-    """Draw the existing OP/IP header and footer on every page."""
+    """Use the same header and footer design for both OP and IP bills."""
     canvas.saveState()
+
     page_w, page_h = A4
     left = 15 * mm
     right = page_w - 15 * mm
+
     logo_path = ASSETS_DIR / "maarga_logo.png"
 
-    if bill_type == "OP":
-        canvas.setFillColor(BLACK)
-        canvas.setFont("Helvetica-Bold", 12)
-        canvas.drawString(
+    # Common header for both OP and IP
+    if logo_path.exists():
+        canvas.drawImage(
+            str(logo_path),
             left,
-            page_h - 12 * mm,
-            "MAARGA MINDCARE PRIVATE LIMITED",
-        )
-        canvas.setFont("Helvetica", 7.5)
-        canvas.drawString(
-            left,
-            page_h - 20 * mm,
-            "A-14, Golfcourse Ext road, Block A, Sushant Lok III, "
-            "Sector 57, Gurugram, Haryana, 122011",
+            page_h - 26 * mm,
+            width=18 * mm,
+            height=17 * mm,
+            preserveAspectRatio=True,
+            anchor="c",
+            mask="auto",
         )
 
-        if logo_path.exists():
-            canvas.drawImage(
-                str(logo_path),
-                right - 22 * mm,
-                page_h - 24 * mm,
-                width=20 * mm,
-                height=20 * mm,
-                preserveAspectRatio=True,
-                anchor="c",
-                mask="auto",
-            )
+    text_x = left + 23 * mm
 
-        canvas.setLineWidth(0.6)
-        canvas.setStrokeColor(GRID)
-        canvas.line(left, page_h - 27 * mm, right, page_h - 27 * mm)
-        canvas.line(left, 15 * mm, right, 15 * mm)
-        canvas.setFillColor(FOOTER)
-        canvas.setFont("Helvetica", 6.5)
-        canvas.drawString(left, 10 * mm, "Printed from MAARGA Mindcare")
-        canvas.drawRightString(right, 10 * mm, f"Page {doc.page}")
-        canvas.setFont("Helvetica", 6)
-        canvas.drawString(
-            left,
-            6 * mm,
-            "Website: www.maargamindcare.com  |  Email: maarga@maargamindcare.com",
-        )
-    else:
-        if logo_path.exists():
-            canvas.drawImage(
-                str(logo_path),
-                left,
-                page_h - 26 * mm,
-                width=18 * mm,
-                height=17 * mm,
-                preserveAspectRatio=True,
-                anchor="c",
-                mask="auto",
-            )
+    canvas.setFillColor(BLACK)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(
+        text_x,
+        page_h - 13 * mm,
+        "MAARGA MINDCARE - GURUGRAM ( 2MG )",
+    )
 
-        text_x = left + 23 * mm
-        canvas.setFillColor(BLACK)
-        canvas.setFont("Helvetica", 14)
-        canvas.drawString(
-            text_x,
-            page_h - 13 * mm,
-            "MAARGA MINDCARE - GURUGRAM ( 2MG )",
-        )
-        canvas.setFont("Helvetica", 8)
-        canvas.drawString(
-            text_x,
-            page_h - 19 * mm,
-            "A-14, Golfcourse Ext road, Block A, Sushant Lok III, Sector 57, Gurugram, Haryana, 122011",
-        )
-        canvas.setStrokeColor(BLACK)
-        canvas.setLineWidth(0.8)
-        canvas.line(left, page_h - 28 * mm, right, page_h - 28 * mm)
-        canvas.setLineWidth(0.6)
-        canvas.line(left, 14 * mm, right, 14 * mm)
-        canvas.setFillColor(FOOTER)
-        canvas.setFont("Helvetica", 7)
-        canvas.drawString(
-            left,
-            10 * mm,
-            "Powered By MEDNET for MAARGA MINDCARE - GURUGRAM ( 2MG )",
-        )
-        canvas.drawRightString(right, 10 * mm, f"Page {doc.page}")
-        canvas.drawRightString(right, 6 * mm, "www.mednetlabs.com")
+    canvas.setFont("Helvetica", 8)
+    canvas.drawString(
+        text_x,
+        page_h - 19 * mm,
+        "A-14, Golfcourse Ext road, Block A, Sushant Lok III, "
+        "Sector 57, Gurugram, Haryana, 122011",
+    )
+
+    # Header separator
+    canvas.setStrokeColor(BLACK)
+    canvas.setLineWidth(0.8)
+    canvas.line(left, page_h - 28 * mm, right, page_h - 28 * mm)
+
+    # Common footer for both OP and IP
+    canvas.setLineWidth(0.6)
+    canvas.line(left, 14 * mm, right, 14 * mm)
+
+    canvas.setFillColor(FOOTER)
+    canvas.setFont("Helvetica", 7)
+
+    canvas.drawString(
+        left,
+        10 * mm,
+        "Powered By Engen for MAARGA MINDCARE - GURUGRAM ( 2MG )",
+    )
+
+    canvas.drawRightString(
+        right,
+        10 * mm,
+        f"Page {doc.page}",
+    )
+
+    canvas.drawRightString(
+        right,
+        6 * mm,
+        "https://engencbss.com/",
+    )
 
     canvas.restoreState()
+
 
 
 def _table_style():
@@ -1422,7 +1403,7 @@ def _generate_bill_pdf(bill_id: int, expected_type: str) -> Response:
         pagesize=A4,
         rightMargin=15 * mm,
         leftMargin=15 * mm,
-        topMargin=(30 if is_op else 33) * mm,
+        topMargin=33 * mm,
         bottomMargin=20 * mm,
         title=filename[:-4],
         author="Maarga Mindcare",
