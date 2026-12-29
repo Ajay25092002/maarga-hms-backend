@@ -36,20 +36,24 @@ REPORTS = {
 
 BASE_SELECTS = {
     "patient-registration": """
-        SELECT
-            p.registered_at AS report_date,
-            p.patient_id AS "Patient Number",
-            p.name AS "Patient Name",
-            p.mobile AS "Mobile",
-            p.gender AS "Gender",
-            p.date_of_birth AS "Date of Birth",
-            COALESCE(
-                NULLIF(p.source_of_lead, ''),
-                'Not Specified'
-            ) AS "Source of Lead",
-            p.registered_at AS "Registration Date"
-        FROM public.patients p
-    """,
+    SELECT
+        p.registered_at AS report_date,
+        p.patient_id AS "Patient Number",
+        p.name AS "Patient Name",
+        p.mobile AS "Mobile",
+        p.email AS "Email Address",
+        p.address AS "Address",
+        p.pincode AS "Pincode",
+        p.referral AS "Referral",
+        p.gender AS "Gender",
+        p.date_of_birth AS "Date of Birth",
+        COALESCE(
+            NULLIF(p.source_of_lead, ''),
+            'Not Specified'
+        ) AS "Source of Lead",
+        p.registered_at AS "Registration Date"
+    FROM public.patients p
+""",
 
     "op-billing": """
         WITH bill_financials AS (
